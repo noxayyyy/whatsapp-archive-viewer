@@ -1,28 +1,29 @@
 import { SCAN_TOKEN, MY_NAME } from './config.js';
 
-const DATE_REGEX = /(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*(\d{1,2}:\d{1,2}(?::\d{1,2})?(?:\s*[aApP][mM])?)\s*-\s*(.*?):\s*(.*)/;
-// Matches BOTH iOS (<attached: file>) AND Android (file (file attached))
-const ATTACHMENT_REGEX = /<attached:\s*([^>]+)>|([^\n\r\t]+?)\s*\(file attached\)/i;
-
 const MSG_CHUNK_SIZE = 50;
 const MEDIA_CHUNK_SIZE = 30;
 const MAX_DOM_MSGS = 200;
 
-let allChats = {};
 let currentChatID = null;
+let currentFolders = [];
 let currentTab = 'images';
-let globalChatFolders = [];
 let globalValidGroups = {};
 let globalFolderStats = {};
 let globalSidebarEntries = [];
 let lastRenderedSourceFolder = null;
 
 let renderState = {
-    msgStartIndex: 0,
-    msgEndIndex: 0,
-    mediaIndex: 0,
+    firstCursor: null,
+    lastCursor: null,
+    hasMoreBefore: false,
+    hasMoreAfter: false,
+    isLoadingMsgs: false,
+    mediaOffset: 0,
+    mediaHasMore: false,
+    mediaLoading: false,
     isSearching: false,
-    isHistoryView: false
+    isHistoryView: false,
+    activeLoadSeq: 0
 };
 
 const getSafeId = (str) => {
@@ -30,6 +31,31 @@ const getSafeId = (str) => {
     const binString = Array.from(bytes, (byte) => String.fromCodePoint(byte)).join('');
     return btoa(binString).replace(/[^a-zA-Z0-9]/g, '');
 };
+
+async function apiFetch(action, params = {}) {
+    const url = new URLSearchParams();
+    url.set('action', action);
+
+    for (const [key, value] of Object.entries(params)) {
+        if (value === undefined || value === null) continue;
+        if (Array.isArray(value)) {
+            value.forEach(v => url.append(`${key}[]`, v));
+        } else {
+            url.set(key, String(value));
+        }
+    }
+
+    const res = await fetch(`api.php?${url.toString()}`, {
+        headers: {
+            'X-Chronicle-Token': SCAN_TOKEN
+        }
+    });
+
+    if (!res.ok) {
+        throw new Error(`API error (${res.status}) on ${action}`);
+    }
+    return res.json();
+}
 
 // --- MOBILE NAVIGATION HELPERS ---
 window.closeMobileChat = () => {
@@ -66,7 +92,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (msgSearch) {
         msgSearch.addEventListener('input', (e) => {
             clearTimeout(timeout);
-            timeout = setTimeout(() => handleSearch(e.target.value), 300);
+            timeout = setTimeout(() => handleSearch(e.target.value.trim()), 300);
         });
     }
 
@@ -76,68 +102,22 @@ document.addEventListener('DOMContentLoaded', () => {
 
 async function initApp() {
     try {
-        const response = await fetch('scan.php', {
-            headers: {
-                'X-Chronicle-Token': SCAN_TOKEN
-            }
-        });
-        const chatFolders = await response.json();
-        globalChatFolders = chatFolders;
+        const chats = await apiFetch('list');
+        globalFolderStats = {};
+        globalValidGroups = {};
 
-        const promises = chatFolders.map(async (chatObj) => {
-            const folderName = chatObj.id;
-            const fileInventory = chatObj.files || [];
-
-            const safeFolder = encodeURIComponent(folderName);
-            try {
-                const txtRes = await fetch(`${safeFolder}/_chat.txt`, {
-                    headers: {
-                        'X-Chronicle-Token': SCAN_TOKEN
-                    }
-                });
-                if (txtRes.ok) {
-                    const text = await txtRes.text();
-                    const parsed = parseChat(text, folderName, fileInventory);
-
-                    let timestamp = 0;
-                    let lastMsg = '';
-                    let lastDate = '';
-                    if (parsed.messages.length > 0) {
-                        const msg = parsed.messages[parsed.messages.length - 1];
-                        timestamp = parseDateString(msg.date, msg.time);
-                        lastMsg = msg.text;
-                        lastDate = msg.date;
-                    }
-
-                    return {
-                        id: folderName,
-                        timestamp: timestamp,
-                        lastMsg: lastMsg,
-                        lastDate: lastDate
-                    };
-                }
-            } catch (e) {
-                console.warn(`Could not preload ${folderName}:`, e);
-            }
-
-            return {
-                id: folderName,
-                timestamp: 0,
-                lastMsg: '',
-                lastDate: ''
+        chats.forEach(c => {
+            globalFolderStats[c.id] = {
+                id: c.id,
+                timestamp: c.timestamp || 0,
+                lastMsg: c.lastMsg || '',
+                lastDate: c.lastDate || '',
+                msgCount: c.msgCount || 0
             };
         });
 
-        const results = await Promise.allSettled(promises);
-
-        results.forEach((result) => {
-            if (result.status === 'fulfilled' && result.value) {
-                globalFolderStats[result.value.id] = result.value;
-            }
-        });
-
         const baseMap = {};
-        chatFolders.forEach(chatObj => {
+        chats.forEach(chatObj => {
             let baseName = chatObj.id;
             let suffix = null;
             const underscoreMatch = chatObj.id.match(/^(.+?)_(\d{2})$/);
@@ -216,14 +196,19 @@ async function initApp() {
 
         globalSidebarEntries.sort((a, b) => b.timestamp - a.timestamp);
         renderSidebar(globalSidebarEntries);
-
     } catch (err) {
-        console.error("Initialization error:", err);
+        console.error('Initialization error:', err);
+        const listContainer = document.getElementById('chatList');
+        if (listContainer) {
+            listContainer.innerHTML = '<div style="padding:40px; text-align:center; color:var(--text-secondary);">Failed to load chats.</div>';
+        }
     }
 }
 
-async function loadChat(folderID) {
-    currentChatID = folderID;
+async function openChatSession(displayID, folders) {
+    currentChatID = displayID;
+    currentFolders = folders;
+    const loadSeq = ++renderState.activeLoadSeq;
 
     // Slide chat into view on mobile
     const chatArea = document.getElementById('chatArea');
@@ -231,43 +216,25 @@ async function loadChat(folderID) {
     const drawer = document.getElementById('mediaDrawer');
     if (drawer) drawer.classList.remove('active');
 
-    if (!allChats[folderID]) {
-        const container = document.getElementById('messageContainer');
-        container.innerHTML = '<div class="loading-indicator">Loading chat...</div>';
-
-        const chatObj = globalChatFolders.find(c => c.id === folderID);
-        if (!chatObj) return;
-
-        const safeFolder = encodeURIComponent(folderID);
-        const txtRes = await fetch(`${safeFolder}/_chat.txt`, {
-            headers: {
-                'X-Chronicle-Token': SCAN_TOKEN
-            }
-        });
-        if (txtRes.ok) {
-            const text = await txtRes.text();
-            allChats[folderID] = parseChat(text, folderID, chatObj.files || []);
-        } else {
-            container.innerHTML = '<div class="loading-indicator">Failed to load chat.</div>';
-            return;
-        }
-    }
-
-    const data = allChats[folderID];
     renderState.isSearching = false;
     renderState.isHistoryView = false;
+    renderState.firstCursor = null;
+    renderState.lastCursor = null;
+    renderState.hasMoreBefore = false;
+    renderState.hasMoreAfter = false;
+    renderState.isLoadingMsgs = true;
+    renderState.mediaOffset = 0;
+    renderState.mediaHasMore = false;
     lastRenderedSourceFolder = null;
 
     document.querySelectorAll('.chat-item').forEach(el => el.classList.remove('active'));
-
-    const safeFolderId = getSafeId(folderID);
-    const activeItem = document.getElementById(`chat-item-${safeFolderId}`);
+    const activeItem = document.getElementById(`chat-item-${getSafeId(displayID)}`);
     if (activeItem) {
         activeItem.classList.add('active');
         activeItem.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
 
-    document.getElementById('chatTitle').innerText = folderID;
+    document.getElementById('chatTitle').innerText = displayID;
     document.getElementById('jumpToPresentBtn').style.display = 'none';
 
     const searchBox = document.getElementById('msgSearch');
@@ -279,120 +246,51 @@ async function loadChat(folderID) {
     tabs.forEach(t => t.classList.remove('active'));
     if (tabs.length > 0) tabs[0].classList.add('active');
 
-    const totalMsgs = data.messages.length;
-    renderState.msgEndIndex = totalMsgs;
-    renderState.msgStartIndex = Math.max(0, totalMsgs - MSG_CHUNK_SIZE);
-    renderState.mediaIndex = 0;
-
     const container = document.getElementById('messageContainer');
-    container.innerHTML = '';
-    renderMessageChunk(data.messages.slice(renderState.msgStartIndex, renderState.msgEndIndex), 'bottom');
+    container.innerHTML = '<div class="loading-indicator">Loading chat...</div>';
 
-    container.scrollTop = container.scrollHeight;
+    try {
+        const data = await apiFetch('messages', {
+            folders: currentFolders,
+            dir: 'latest',
+            limit: MSG_CHUNK_SIZE
+        });
 
-    setTimeout(() => {
-        renderMediaDrawer(true);
-    }, 100);
+        if (loadSeq !== renderState.activeLoadSeq) return;
+
+        renderState.firstCursor = data.first_cursor;
+        renderState.lastCursor = data.last_cursor;
+        renderState.hasMoreBefore = data.has_more_before;
+        renderState.hasMoreAfter = data.has_more_after;
+
+        container.innerHTML = '';
+        renderMessageChunk(data.messages, 'bottom');
+        container.scrollTop = container.scrollHeight;
+
+        setTimeout(() => {
+            if (loadSeq === renderState.activeLoadSeq) {
+                renderMediaDrawer(true);
+            }
+        }, 100);
+    } catch (err) {
+        if (loadSeq !== renderState.activeLoadSeq) return;
+        console.error('Failed to load chat:', err);
+        container.innerHTML = '<div class="loading-indicator">Failed to load chat.</div>';
+    } finally {
+        if (loadSeq === renderState.activeLoadSeq) {
+            renderState.isLoadingMsgs = false;
+        }
+    }
+}
+
+async function loadChat(folderID) {
+    return openChatSession(folderID, [folderID]);
 }
 
 async function loadMergedChat(baseName) {
     const foldersList = globalValidGroups[baseName];
-    currentChatID = baseName;
-
-    const chatArea = document.getElementById('chatArea');
-    if (chatArea) chatArea.classList.add('active');
-    const drawer = document.getElementById('mediaDrawer');
-    if (drawer) drawer.classList.remove('active');
-
-    if (!allChats[baseName]) {
-        const container = document.getElementById('messageContainer');
-        container.innerHTML = '<div class="loading-indicator">Merging chats...</div>';
-
-        let mergedMessages = [];
-        let mergedMedia = { images: [], videos: [], docs: [] };
-
-        for (const f of foldersList) {
-            const safeFolder = encodeURIComponent(f.id);
-            const txtRes = await fetch(`${safeFolder}/_chat.txt`, {
-                headers: { 'X-Chronicle-Token': SCAN_TOKEN }
-            });
-            if (txtRes.ok) {
-                const text = await txtRes.text();
-                const parsed = parseChat(text, f.id, f.files || []);
-                parsed.messages.forEach(m => m.sourceFolder = f.id);
-                mergedMessages = mergedMessages.concat(parsed.messages);
-                mergedMedia.images = mergedMedia.images.concat(parsed.media.images);
-                mergedMedia.videos = mergedMedia.videos.concat(parsed.media.videos);
-                mergedMedia.docs = mergedMedia.docs.concat(parsed.media.docs);
-            }
-        }
-
-        mergedMessages.sort((a, b) => {
-            const timeA = parseDateString(a.date, a.time);
-            const timeB = parseDateString(b.date, b.time);
-            if (timeA !== timeB) return timeA - timeB;
-            if (a.text < b.text) return -1;
-            if (a.text > b.text) return 1;
-            return 0;
-        });
-
-        const finalMessages = [];
-        for (let i = 0; i < mergedMessages.length; i++) {
-            const m = mergedMessages[i];
-            if (i > 0) {
-                const prev = finalMessages[finalMessages.length - 1];
-                if (m.date === prev.date && m.time === prev.time && m.sender === prev.sender && m.text === prev.text) {
-                    continue;
-                }
-            }
-            finalMessages.push(m);
-        }
-
-        finalMessages.forEach((m, idx) => m.originalIndex = idx);
-
-        allChats[baseName] = { messages: finalMessages, media: mergedMedia };
-    }
-
-    const data = allChats[baseName];
-    renderState.isSearching = false;
-    renderState.isHistoryView = false;
-    lastRenderedSourceFolder = null;
-
-    document.querySelectorAll('.chat-item').forEach(el => el.classList.remove('active'));
-
-    const safeFolderId = getSafeId(baseName);
-    const activeItem = document.getElementById(`chat-item-${safeFolderId}`);
-    if (activeItem) {
-        activeItem.classList.add('active');
-        activeItem.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
-
-    document.getElementById('chatTitle').innerText = baseName;
-    document.getElementById('jumpToPresentBtn').style.display = 'none';
-
-    const searchBox = document.getElementById('msgSearch');
-    searchBox.style.display = 'block';
-    searchBox.value = '';
-
-    currentTab = 'images';
-    const tabs = document.querySelectorAll('.tab');
-    tabs.forEach(t => t.classList.remove('active'));
-    if (tabs.length > 0) tabs[0].classList.add('active');
-
-    const totalMsgs = data.messages.length;
-    renderState.msgEndIndex = totalMsgs;
-    renderState.msgStartIndex = Math.max(0, totalMsgs - MSG_CHUNK_SIZE);
-    renderState.mediaIndex = 0;
-
-    const container = document.getElementById('messageContainer');
-    container.innerHTML = '';
-    renderMessageChunk(data.messages.slice(renderState.msgStartIndex, renderState.msgEndIndex), 'bottom');
-
-    container.scrollTop = container.scrollHeight;
-
-    setTimeout(() => {
-        renderMediaDrawer(true);
-    }, 100);
+    if (!foldersList) return;
+    return openChatSession(baseName, foldersList.map(f => f.id));
 }
 
 window.jumpToLatest = () => {
@@ -404,126 +302,187 @@ window.jumpToLatest = () => {
     }
 };
 
-window.jumpToMessage = (index) => {
-    if (!currentChatID) return;
-    const data = allChats[currentChatID];
-    if (!data) return;
-    const totalMsgs = data.messages.length;
+window.jumpToMessage = async (msgId) => {
+    if (!currentChatID || !currentFolders.length) return;
+    const loadSeq = ++renderState.activeLoadSeq;
 
     renderState.isSearching = false;
     renderState.isHistoryView = true;
+    renderState.isLoadingMsgs = true;
+    lastRenderedSourceFolder = null;
 
     document.getElementById('msgSearch').value = '';
-
-    const windowSize = MSG_CHUNK_SIZE;
-    let start = Math.max(0, index - Math.floor(windowSize / 2));
-    let end = Math.min(totalMsgs, start + windowSize);
-
-    if (end - start < windowSize && start > 0) {
-        start = Math.max(0, end - windowSize);
-    }
-
-    renderState.msgStartIndex = start;
-    renderState.msgEndIndex = end;
-
     const container = document.getElementById('messageContainer');
-    container.innerHTML = '';
+    container.innerHTML = '<div class="loading-indicator">Jumping to message...</div>';
 
-    renderMessageChunk(data.messages.slice(start, end), 'bottom');
+    try {
+        const data = await apiFetch('around', {
+            folders: currentFolders,
+            msg_id: msgId,
+            limit: MSG_CHUNK_SIZE
+        });
 
-    const targetEl = document.getElementById(`msg-${index}`);
-    if (targetEl) {
-        targetEl.scrollIntoView({ block: 'center', behavior: 'auto' });
-        targetEl.classList.add('flash-highlight');
-        setTimeout(() => targetEl.classList.remove('flash-highlight'), 2000);
+        if (loadSeq !== renderState.activeLoadSeq) return;
+
+        renderState.firstCursor = data.first_cursor;
+        renderState.lastCursor = data.last_cursor;
+        renderState.hasMoreBefore = data.has_more_before;
+        renderState.hasMoreAfter = data.has_more_after;
+
+        container.innerHTML = '';
+        renderMessageChunk(data.messages, 'bottom');
+
+        const targetEl = document.getElementById(`msg-${msgId}`);
+        if (targetEl) {
+            targetEl.scrollIntoView({ block: 'center', behavior: 'auto' });
+            targetEl.classList.add('flash-highlight');
+            setTimeout(() => targetEl.classList.remove('flash-highlight'), 2000);
+        }
+
+        updateJumpButton();
+    } catch (err) {
+        if (loadSeq !== renderState.activeLoadSeq) return;
+        console.error('Failed to jump to message:', err);
+        container.innerHTML = '<div class="loading-indicator">Failed to load message.</div>';
+    } finally {
+        if (loadSeq === renderState.activeLoadSeq) {
+            renderState.isLoadingMsgs = false;
+        }
     }
-
-    updateJumpButton();
 };
 
 function updateJumpButton() {
     const container = document.getElementById('messageContainer');
-    const data = allChats[currentChatID];
-    if (!data) return;
-
-    const totalMsgs = data.messages.length;
     const distFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
-
-    const isAtVirtualEnd = renderState.msgEndIndex >= totalMsgs - 20;
     const isAtVisualBottom = distFromBottom < 300;
 
-    if (isAtVirtualEnd && isAtVisualBottom) {
+    if (!renderState.hasMoreAfter && isAtVisualBottom) {
         document.getElementById('jumpToPresentBtn').style.display = 'none';
     } else {
         document.getElementById('jumpToPresentBtn').style.display = 'flex';
     }
 }
 
-function handleMessageScroll() {
-    if (renderState.isSearching) return;
-    if (!currentChatID || !allChats[currentChatID]) return;
+async function handleMessageScroll() {
+    if (renderState.isSearching || renderState.isLoadingMsgs) return;
+    if (!currentChatID || !currentFolders.length) return;
+
     const container = document.getElementById('messageContainer');
-    const data = allChats[currentChatID];
-    const totalMsgs = data.messages.length;
+    const loadSeq = renderState.activeLoadSeq;
 
-    if (container.scrollTop === 0 && renderState.msgStartIndex > 0) {
-        const currentStart = renderState.msgStartIndex;
-        const newStart = Math.max(0, currentStart - MSG_CHUNK_SIZE);
-        const chunk = data.messages.slice(newStart, currentStart);
+    // Load older messages when near top
+    if (container.scrollTop <= 40 && renderState.hasMoreBefore && renderState.firstCursor) {
+        renderState.isLoadingMsgs = true;
+        try {
+            const c = renderState.firstCursor;
+            const data = await apiFetch('messages', {
+                folders: currentFolders,
+                dir: 'before',
+                limit: MSG_CHUNK_SIZE,
+                cursor_ts: c.ts,
+                cursor_seq: c.seq,
+                cursor_id: c.id
+            });
+            if (loadSeq !== renderState.activeLoadSeq) return;
 
-        renderMessageChunk(chunk, 'top');
-        renderState.msgStartIndex = newStart;
-
-        pruneDOM('bottom');
+            if (data.messages.length > 0) {
+                renderMessageChunk(data.messages, 'top');
+                renderState.firstCursor = data.first_cursor;
+            }
+            renderState.hasMoreBefore = data.has_more_before;
+            pruneDOM('bottom');
+        } catch (err) {
+            console.error('Failed loading older messages:', err);
+        } finally {
+            if (loadSeq === renderState.activeLoadSeq) {
+                renderState.isLoadingMsgs = false;
+            }
+        }
     }
+    // Load newer messages when near bottom
+    else if (
+        container.scrollHeight - container.scrollTop <= container.clientHeight + 100 &&
+        renderState.hasMoreAfter &&
+        renderState.lastCursor
+    ) {
+        renderState.isLoadingMsgs = true;
+        try {
+            const c = renderState.lastCursor;
+            const data = await apiFetch('messages', {
+                folders: currentFolders,
+                dir: 'after',
+                limit: MSG_CHUNK_SIZE,
+                cursor_ts: c.ts,
+                cursor_seq: c.seq,
+                cursor_id: c.id
+            });
+            if (loadSeq !== renderState.activeLoadSeq) return;
 
-    if (container.scrollHeight - container.scrollTop <= container.clientHeight + 100) {
-        if (renderState.msgEndIndex < totalMsgs) {
-            const currentEnd = renderState.msgEndIndex;
-            const newEnd = Math.min(totalMsgs, currentEnd + MSG_CHUNK_SIZE);
-            const chunk = data.messages.slice(currentEnd, newEnd);
-
-            renderMessageChunk(chunk, 'bottom');
-            renderState.msgEndIndex = newEnd;
-
+            if (data.messages.length > 0) {
+                renderMessageChunk(data.messages, 'bottom');
+                renderState.lastCursor = data.last_cursor;
+            }
+            renderState.hasMoreAfter = data.has_more_after;
             pruneDOM('top');
+        } catch (err) {
+            console.error('Failed loading newer messages:', err);
+        } finally {
+            if (loadSeq === renderState.activeLoadSeq) {
+                renderState.isLoadingMsgs = false;
+            }
         }
     }
 
     updateJumpButton();
 }
 
+function getCursorFromEl(el) {
+    if (!el || !el.dataset.id) return null;
+    return {
+        ts: parseInt(el.dataset.ts, 10),
+        seq: parseInt(el.dataset.seq, 10),
+        id: parseInt(el.dataset.id, 10)
+    };
+}
+
 function pruneDOM(direction) {
     const container = document.getElementById('messageContainer');
+    const msgEls = container.querySelectorAll('.msg');
+    if (msgEls.length <= MAX_DOM_MSGS) return;
+
+    const toRemove = msgEls.length - MAX_DOM_MSGS;
     const children = Array.from(container.children);
-    const count = children.length;
-
-    if (count <= MAX_DOM_MSGS) return;
-
-    const toRemove = count - MAX_DOM_MSGS;
 
     if (direction === 'top') {
         let removedHeight = 0;
-        let msgCount = 0;
-        for (let i = 0; i < toRemove; i++) {
-            if (children[i]) {
-                removedHeight += children[i].offsetHeight;
-                if (children[i].classList.contains('msg')) msgCount++;
-                children[i].remove();
-            }
+        let removedMsgs = 0;
+        for (let i = 0; i < children.length && removedMsgs < toRemove; i++) {
+            const el = children[i];
+            removedHeight += el.offsetHeight;
+            if (el.classList.contains('msg')) removedMsgs++;
+            el.remove();
         }
+        // Clean stray leading dividers handled by next prepend
         container.scrollTop = Math.max(0, container.scrollTop - removedHeight);
-        renderState.msgStartIndex += msgCount;
 
-    } else if (direction === 'bottom') {
-        let msgCount = 0;
-        for (let i = count - 1; i >= count - toRemove; i--) {
-            if (children[i]) {
-                if (children[i].classList.contains('msg')) msgCount++;
-                children[i].remove();
-            }
+        const firstMsg = container.querySelector('.msg');
+        if (firstMsg) {
+            renderState.firstCursor = getCursorFromEl(firstMsg);
+            renderState.hasMoreBefore = true;
         }
-        renderState.msgEndIndex -= msgCount;
+    } else if (direction === 'bottom') {
+        let removedMsgs = 0;
+        for (let i = children.length - 1; i >= 0 && removedMsgs < toRemove; i--) {
+            const el = children[i];
+            if (el.classList.contains('msg')) removedMsgs++;
+            el.remove();
+        }
+
+        const remainingMsgs = container.querySelectorAll('.msg');
+        if (remainingMsgs.length > 0) {
+            renderState.lastCursor = getCursorFromEl(remainingMsgs[remainingMsgs.length - 1]);
+            renderState.hasMoreAfter = true;
+        }
     }
 }
 
@@ -536,54 +495,86 @@ function renderMessageChunk(chunk, position) {
 
     chunk.forEach(msg => {
         if (msg.date !== lastDate) {
-            html += `<div class="date-divider">${escapeHTML(msg.date)}</div>`;
+            html += `<div class="date-divider" data-date="${escapeHTML(msg.date)}">${escapeHTML(msg.date)}</div>`;
             lastDate = msg.date;
         }
 
-        if (msg.sourceFolder && lastRenderedSourceFolder !== null && msg.sourceFolder !== lastRenderedSourceFolder) {
+        if (
+            currentFolders.length > 1 &&
+            position === 'bottom' &&
+            msg.sourceFolder &&
+            lastRenderedSourceFolder !== null &&
+            msg.sourceFolder !== lastRenderedSourceFolder
+        ) {
             html += `<div class="source-boundary">Continued from: ${escapeHTML(msg.sourceFolder)}</div>`;
         }
-        lastRenderedSourceFolder = msg.sourceFolder || null;
+        if (position === 'bottom') {
+            lastRenderedSourceFolder = msg.sourceFolder || null;
+        }
 
         const isMe = msg.sender.includes(MY_NAME);
-
-        let senderColor = isMe ? 'var(--bubble-text-me)' : stringToColor(msg.sender);
+        const senderColor = isMe ? 'var(--bubble-text-me)' : stringToColor(msg.sender);
         const senderHtml = `<span class="sender-name ${isMe ? 'sender-me' : ''}" style="color:${isMe ? 'inherit' : senderColor}; opacity: ${isMe ? 0.8 : 1}">${escapeHTML(msg.sender)}</span>`;
 
         html += `
-            <div class="msg ${isMe ? 'msg-me' : 'msg-them'}" id="msg-${msg.originalIndex}">
+            <div class="msg ${isMe ? 'msg-me' : 'msg-them'}"
+                 id="msg-${msg.id}"
+                 data-id="${msg.id}"
+                 data-ts="${msg.timestamp}"
+                 data-seq="${msg.seq}"
+                 data-date="${escapeHTML(msg.date)}">
                 ${senderHtml}
                 ${formatMessageContent(msg)}
-                <div class="msg-meta">${msg.time}</div>
+                <div class="msg-meta">${escapeHTML(msg.time)}</div>
             </div>
         `;
     });
 
     if (position === 'bottom') {
         container.insertAdjacentHTML('beforeend', html);
+        dedupeAdjacentDateDividers(container);
     } else {
         container.insertAdjacentHTML('afterbegin', html);
+        dedupeAdjacentDateDividers(container);
         const newScrollHeight = container.scrollHeight;
         container.scrollTop = newScrollHeight - oldScrollHeight;
     }
 }
 
+function dedupeAdjacentDateDividers(container) {
+    const dividers = container.querySelectorAll('.date-divider');
+    let prevDate = null;
+    dividers.forEach(div => {
+        const date = div.dataset.date;
+        if (date === prevDate) {
+            div.remove();
+        } else {
+            prevDate = date;
+        }
+    });
+}
+
 function handleMediaScroll() {
     const container = document.getElementById('drawerContent');
-    if (container.scrollHeight > container.clientHeight && container.scrollHeight - container.scrollTop <= container.clientHeight + 200) {
+    if (
+        !renderState.mediaLoading &&
+        renderState.mediaHasMore &&
+        container.scrollHeight > container.clientHeight &&
+        container.scrollHeight - container.scrollTop <= container.clientHeight + 200
+    ) {
         renderMediaDrawer(false);
     }
 }
 
-function renderMediaDrawer(reset = false) {
-    if (!currentChatID || !allChats[currentChatID]) return;
-    const media = allChats[currentChatID].media;
+async function renderMediaDrawer(reset = false) {
+    if (!currentChatID || !currentFolders.length) return;
     const container = document.getElementById('drawerContent');
     if (!container) return;
 
     if (reset) {
         container.innerHTML = '';
-        renderState.mediaIndex = 0;
+        renderState.mediaOffset = 0;
+        renderState.mediaHasMore = true;
         if (currentTab === 'images' || currentTab === 'videos') {
             container.className = 'drawer-content media-grid';
         } else {
@@ -591,59 +582,69 @@ function renderMediaDrawer(reset = false) {
         }
     }
 
-    const start = renderState.mediaIndex;
-    const end = start + MEDIA_CHUNK_SIZE;
-    let targetArray = [];
+    if (renderState.mediaLoading || !renderState.mediaHasMore) return;
 
-    if (currentTab === 'images') targetArray = media.images;
-    else if (currentTab === 'videos') targetArray = media.videos;
-    else targetArray = media.docs;
+    const loadSeq = renderState.activeLoadSeq;
+    const activeTab = currentTab;
+    renderState.mediaLoading = true;
 
-    console.log(`[Chronicle] Drawing tab '${currentTab}': ${targetArray.length} items total, rendering index ${start} to ${end}`);
+    try {
+        const data = await apiFetch('media', {
+            folders: currentFolders,
+            type: activeTab,
+            limit: MEDIA_CHUNK_SIZE,
+            offset: renderState.mediaOffset
+        });
 
-    if (start >= targetArray.length) {
-        if (targetArray.length === 0 && reset) {
-            container.innerHTML = `<div style="padding:40px 16px; text-align:center; color:var(--text-secondary); width:100%; grid-column:1/-1;">No ${currentTab} found in this chat</div>`;
+        if (loadSeq !== renderState.activeLoadSeq || activeTab !== currentTab) return;
+
+        const items = data.items || [];
+        renderState.mediaHasMore = Boolean(data.has_more);
+        renderState.mediaOffset += items.length;
+
+        if (items.length === 0 && reset) {
+            container.innerHTML = `<div style="padding:40px 16px; text-align:center; color:var(--text-secondary); width:100%; grid-column:1/-1;">No ${activeTab} found in this chat</div>`;
+            return;
         }
-        return;
+
+        let html = '';
+        items.forEach(item => {
+            const safeId = getSafeId(`${item.folder}/${item.filename}`);
+
+            if (activeTab === 'images') {
+                html += `<div class="grid-item">
+                            <div class="grid-content">
+                                <img src="${item.path}" loading="lazy" onclick="window.open('${item.path}')">
+                            </div>
+                         </div>`;
+            } else if (activeTab === 'videos') {
+                html += `<div class="grid-item video-item" id="vid-${safeId}">
+                            <div class="grid-content">
+                                <video src="${item.path}#t=0.1" preload="metadata" muted playsinline></video>
+                                <div class="mini-play-btn" onclick="window.playPreview('${safeId}')">▶</div>
+                            </div>
+                            <button class="item-menu-btn video-menu-btn" onclick="window.toggleMenu(event, '${safeId}')">⋮</button>
+                            <div class="ctx-menu" id="menu-${safeId}" style="display:none;">
+                                <button class="ctx-menu-item" onclick="window.openVideo('${item.path}')">Full Screen</button>
+                                <button class="ctx-menu-item" onclick="window.downloadFile('${item.path}', '${item.filename.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')">Download</button>
+                            </div>
+                         </div>`;
+            } else {
+                html += `<a href="${item.path}" target="_blank" class="doc-card">
+                            <div class="doc-icon">${escapeHTML(item.ext)}</div>
+                            <span>${escapeHTML(item.filename)}</span>
+                         </a>`;
+            }
+        });
+
+        container.insertAdjacentHTML('beforeend', html);
+    } catch (err) {
+        console.error('Failed loading media drawer:', err);
+    } finally {
+        if (loadSeq === renderState.activeLoadSeq) {
+            renderState.mediaLoading = false;
+        }
     }
-
-    const chunk = targetArray.slice(start, end);
-    let html = '';
-
-    chunk.forEach(item => {
-        if (item.isMissing) return;
-
-        const safeId = getSafeId(item.filename);
-
-        if (currentTab === 'images') {
-            html += `<div class="grid-item">
-                        <div class="grid-content">
-                            <img src="${item.path}" loading="lazy" onclick="window.open('${item.path}')">
-                        </div>
-                     </div>`;
-        } else if (currentTab === 'videos') {
-            html += `<div class="grid-item video-item" id="vid-${safeId}">
-                        <div class="grid-content">
-                            <video src="${item.path}#t=0.1" preload="metadata" muted playsinline></video>
-                            <div class="mini-play-btn" onclick="window.playPreview('${safeId}')">▶</div>
-                        </div>
-                        <button class="item-menu-btn video-menu-btn" onclick="window.toggleMenu(event, '${safeId}')">⋮</button>
-                        <div class="ctx-menu" id="menu-${safeId}" style="display:none;">
-                            <button class="ctx-menu-item" onclick="window.openVideo('${item.path}')">Full Screen</button>
-                            <button class="ctx-menu-item" onclick="window.downloadFile('${item.path}', '${item.filename.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')">Download</button>
-                        </div>
-                     </div>`;
-        } else {
-            html += `<a href="${item.path}" target="_blank" class="doc-card">
-                        <div class="doc-icon">${escapeHTML(item.ext)}</div>
-                        <span>${escapeHTML(item.filename)}</span>
-                     </a>`;
-        }
-    });
-
-    container.insertAdjacentHTML('beforeend', html);
-    renderState.mediaIndex = end;
 }
 
 window.playPreview = (id) => {
@@ -670,7 +671,7 @@ window.playPreview = (id) => {
                 video.currentTime = 0;
                 btn.style.display = 'flex';
             }, 5000);
-        }).catch(e => {});
+        }).catch(() => {});
     } else {
         video.pause();
         btn.style.display = 'flex';
@@ -734,22 +735,18 @@ window.toggleMerge = (event, baseName) => {
     const isMerged = localStorage.getItem(key) === 'true';
     localStorage.setItem(key, isMerged ? 'false' : 'true');
 
-    if (isMerged) {
-        if (allChats[baseName]) {
-            delete allChats[baseName];
-        }
-        if (currentChatID === baseName) {
-            document.getElementById('messageContainer').innerHTML = '';
-            document.getElementById('chatTitle').innerText = 'Select a Chat';
-            currentChatID = null;
-        }
+    if (isMerged && currentChatID === baseName) {
+        document.getElementById('messageContainer').innerHTML = '';
+        document.getElementById('chatTitle').innerText = 'Select a Chat';
+        currentChatID = null;
+        currentFolders = [];
     }
 
     renderSidebar(globalSidebarEntries);
 };
 
-function handleSearch(query) {
-    if (!currentChatID) return;
+async function handleSearch(query) {
+    if (!currentChatID || !currentFolders.length) return;
     const container = document.getElementById('messageContainer');
 
     if (!query) {
@@ -762,71 +759,81 @@ function handleSearch(query) {
         return;
     }
 
+    const loadSeq = ++renderState.activeLoadSeq;
     renderState.isSearching = true;
     container.innerHTML = '<div class="loading-indicator">Searching history...</div>';
 
-    if (!allChats[currentChatID]) return;
-    const msgs = allChats[currentChatID].messages;
-    const lowerQ = query.toLowerCase();
+    try {
+        const data = await apiFetch('search', {
+            folders: currentFolders,
+            q: query,
+            limit: 250
+        });
 
-    const matches = [];
-    for (let i = 0; i < msgs.length; i++) {
-        const m = msgs[i];
-        if (m.text.toLowerCase().includes(lowerQ) || m.sender.toLowerCase().includes(lowerQ)) {
-            matches.push(m);
-            if (matches.length >= 250) break;
+        if (loadSeq !== renderState.activeLoadSeq) return;
+
+        const matches = data.matches || [];
+        container.innerHTML = '';
+
+        if (matches.length === 0) {
+            container.innerHTML = '<div class="loading-indicator">No matches found.</div>';
+            return;
         }
-    }
 
-    container.innerHTML = '';
-    if (matches.length === 0) {
-        container.innerHTML = '<div class="loading-indicator">No matches found.</div>';
-        return;
-    }
-
-    let html = '';
-    matches.forEach(msg => {
-        const isMe = msg.sender.includes(MY_NAME);
         const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         const regex = new RegExp(`(${escapedQuery})(?![^<>]*>)(?![^&;]*;)`, 'gi');
-        let content = formatMessageContent(msg);
 
-        if (!msg.isMedia) {
-            content = content.replace(regex, '<span class="highlight">$1</span>');
+        let html = '';
+        matches.forEach(msg => {
+            const isMe = msg.sender.includes(MY_NAME);
+            let content = formatMessageContent(msg);
+
+            if (!msg.isMedia) {
+                content = content.replace(regex, '<span class="highlight">$1</span>');
+            }
+
+            const senderColor = isMe ? 'var(--bubble-text-me)' : stringToColor(msg.sender);
+            const senderHtml = `<span class="sender-name ${isMe ? 'sender-me' : ''}" style="color:${isMe ? 'inherit' : senderColor}; opacity: ${isMe ? 0.8 : 1}">${escapeHTML(msg.sender)}</span>`;
+
+            html += `
+                <div class="msg ${isMe ? 'msg-me' : 'msg-them'} search-result-item" onclick="window.jumpToMessage(${msg.id})">
+                    ${senderHtml}
+                    ${content}
+                    <div class="msg-meta">${escapeHTML(msg.time)} - ${escapeHTML(msg.date)}</div>
+                </div>
+            `;
+        });
+        container.innerHTML = html;
+
+        if (data.capped) {
+            const notice = document.createElement('div');
+            notice.textContent = 'Only the first 250 matches are shown. Please refine your search.';
+            notice.style.padding = '12px';
+            notice.style.margin = '16px auto';
+            notice.style.textAlign = 'center';
+            notice.style.backgroundColor = 'rgba(255, 255, 255, 0.05)';
+            notice.style.color = 'var(--text-secondary)';
+            notice.style.borderRadius = '8px';
+            notice.style.fontSize = '13px';
+            notice.style.border = '1px solid rgba(255, 255, 255, 0.1)';
+            notice.style.width = '80%';
+            container.appendChild(notice);
         }
-
-        let senderColor = isMe ? 'var(--bubble-text-me)' : stringToColor(msg.sender);
-        const senderHtml = `<span class="sender-name ${isMe ? 'sender-me' : ''}" style="color:${isMe ? 'inherit' : senderColor}; opacity: ${isMe ? 0.8 : 1}">${escapeHTML(msg.sender)}</span>`;
-
-        html += `
-            <div class="msg ${isMe ? 'msg-me' : 'msg-them'} search-result-item" onclick="window.jumpToMessage(${msg.originalIndex})">
-                ${senderHtml}
-                ${content}
-                <div class="msg-meta">${msg.time} - ${escapeHTML(msg.date)}</div>
-            </div>
-        `;
-    });
-    container.innerHTML += html;
-
-    if (matches.length >= 250) {
-        const notice = document.createElement('div');
-        notice.textContent = 'Only the first 250 matches are shown. Please refine your search.';
-        notice.style.padding = '12px';
-        notice.style.margin = '16px auto';
-        notice.style.textAlign = 'center';
-        notice.style.backgroundColor = 'rgba(255, 255, 255, 0.05)';
-        notice.style.color = 'var(--text-secondary)';
-        notice.style.borderRadius = '8px';
-        notice.style.fontSize = '13px';
-        notice.style.border = '1px solid rgba(255, 255, 255, 0.1)';
-        notice.style.width = '80%';
-        container.appendChild(notice);
+    } catch (err) {
+        if (loadSeq !== renderState.activeLoadSeq) return;
+        console.error('Search error:', err);
+        container.innerHTML = '<div class="loading-indicator">Search failed.</div>';
     }
 }
 
 function escapeHTML(str) {
     if (!str) return '';
-    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+    return str
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
 }
 
 function formatMessageContent(msg) {
@@ -864,127 +871,17 @@ function formatMessageContent(msg) {
             <div class="media-container">
                 <video controls preload="metadata" src="${fullPath}#t=0.1"></video>
             </div>
-             ${safeCleanText}
+            ${safeCleanText}
         `;
     }
 
     return `
         ${safeCleanText}
         <a href="${fullPath}" target="_blank" class="doc-card">
-            <div class="doc-icon">${escapeHTML(msg.filename.split('.').pop())}</div>
+            <div class="doc-icon">${escapeHTML((msg.filename || '').split('.').pop())}</div>
             <div style="overflow:hidden; text-overflow:ellipsis;">${escapeHTML(msg.filename)}</div>
         </a>
     `;
-}
-
-function parseChat(rawText, folderName, fileInventory) {
-    const lines = rawText.replace(/\r\n/g, '\n').split('\n');
-    const messages = [];
-    const media = { images: [], videos: [], docs: [] };
-    let currentMsg = null;
-    let globalIndex = 0;
-
-    lines.forEach(line => {
-        const cleanLine = line.replace(/^[​-‏‪-‮\s]+/, '');
-        const match = cleanLine.match(DATE_REGEX);
-
-        if (match) {
-            if (currentMsg) {
-                messages.push(currentMsg);
-            }
-            const [_, date, time, sender, content] = match;
-            currentMsg = {
-                date, time, sender: sender.trim(), text: content.trim(), folder: folderName, sourceFolder: folderName, isMedia: false
-            };
-        } else {
-            if (currentMsg) {
-                currentMsg.text += '\n' + line.trim();
-            }
-        }
-    });
-    if (currentMsg) {
-        messages.push(currentMsg);
-    }
-
-    messages.forEach(msg => {
-        msg.originalIndex = globalIndex++;
-        checkForMedia(msg, media, fileInventory);
-    });
-
-    return { messages, media };
-}
-
-function checkForMedia(msg, mediaStore, fileInventory) {
-    const attachMatch = msg.text.match(ATTACHMENT_REGEX);
-    if (attachMatch) {
-        msg.isMedia = true;
-
-        // Extracts filename from either <attached: file> (group 1) or file (file attached) (group 2)
-        let filename = (attachMatch[1] || attachMatch[2] || '').trim();
-        // Remove directional marks if present
-        filename = filename.replace(/[\u200B-\u200F\u202A-\u202E]/g, '').trim();
-
-        msg.filename = filename;
-        msg.cleanText = msg.text.replace(attachMatch[0], '').trim();
-
-        // Exact match first, fallback to case-insensitive
-        let found = fileInventory.includes(msg.filename);
-        if (!found && Array.isArray(fileInventory)) {
-            const lowerMatch = fileInventory.find(f => f.toLowerCase() === msg.filename.toLowerCase());
-            if (lowerMatch) {
-                msg.filename = lowerMatch;
-                found = true;
-            }
-        }
-
-        if (!found) {
-            msg.isMissing = true;
-            return;
-        }
-
-        const ext = msg.filename.split('.').pop().toLowerCase();
-        const fullPath = `${encodeURIComponent(msg.folder)}/${encodeURIComponent(msg.filename)}`;
-
-        const mediaItem = { path: fullPath, filename: msg.filename, ext: ext, isMissing: false };
-
-        if (['jpg', 'jpeg', 'png', 'gif', 'webp'].includes(ext)) {
-            msg.mediaType = 'image';
-            mediaStore.images.push(mediaItem);
-        } else if (['mp4', 'mov', 'avi', 'mkv'].includes(ext)) {
-            msg.mediaType = 'video';
-            mediaStore.videos.push(mediaItem);
-        } else {
-            msg.mediaType = 'doc';
-            mediaStore.docs.push(mediaItem);
-        }
-    }
-}
-
-function parseDateString(dateStr, timeStr) {
-    if (!dateStr) return 0;
-    const parts = dateStr.split('/');
-    if (parts.length < 3) return 0;
-
-    const day = parseInt(parts[0], 10);
-    const month = parseInt(parts[1], 10) - 1;
-    let year = parseInt(parts[2], 10);
-    if (year < 100) year += 2000;
-
-    const cleanTime = timeStr.replace(/[^\d:]/g, '');
-    const timeParts = cleanTime.split(':');
-    let hour = parseInt(timeParts[0], 10);
-    const min = parseInt(timeParts[1] || 0, 10);
-    const sec = parseInt(timeParts[2] || 0, 10);
-
-    const isPM = /pm/i.test(timeStr);
-    const isAM = /am/i.test(timeStr);
-    if (isPM && hour < 12) {
-        hour += 12;
-    } else if (isAM && hour === 12) {
-        hour = 0;
-    }
-
-    return new Date(year, month, day, hour, min, sec).getTime();
 }
 
 function renderSidebar(entries) {
@@ -1082,7 +979,7 @@ function stringToColor(str) {
         hash = str.charCodeAt(i) + ((hash << 5) - hash);
     }
     const c = (hash & 0x00FFFFFF).toString(16).toUpperCase();
-    return '#' + "00000".substring(0, 6 - c.length) + c;
+    return '#' + '000000'.substring(0, 6 - c.length) + c;
 }
 
 window.loadChat = loadChat;
