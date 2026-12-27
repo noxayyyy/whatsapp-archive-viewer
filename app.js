@@ -1,8 +1,14 @@
 import { SCAN_TOKEN, MY_NAME } from './config.php';
 
 const MSG_CHUNK_SIZE = 50;
-const MEDIA_CHUNK_SIZE = 30;
+const MEDIA_CHUNK_SIZES = {
+    images: 30,
+    videos: 12,
+    docs: 30
+};
 const MAX_DOM_MSGS = 200;
+const MAX_CHAT_CACHE = 20;
+const MAX_MEDIA_CACHE = 40;
 
 let currentChatID = null;
 let currentFolders = [];
@@ -10,7 +16,26 @@ let currentTab = 'images';
 let globalValidGroups = {};
 let globalFolderStats = {};
 let globalSidebarEntries = [];
+let sidebarIndex = [];
 let lastRenderedSourceFolder = null;
+
+// In-memory LRU caches
+const chatLatestCache = new Map();
+const mediaCache = new Map();
+
+// Active request abort controllers
+let chatAbortController = null;
+let searchAbortController = null;
+let mediaAbortController = null;
+
+// Lazy video metadata observer & preview state
+let videoObserver = null;
+let activePreviewTimeout = null;
+let activePreviewVideo = null;
+
+// Scroll rAF guards
+let msgScrollTicking = false;
+let mediaScrollTicking = false;
 
 let renderState = {
     firstCursor: null,
@@ -21,9 +46,11 @@ let renderState = {
     mediaOffset: 0,
     mediaHasMore: false,
     mediaLoading: false,
+    drawerDirty: false,
     isSearching: false,
     isHistoryView: false,
-    activeLoadSeq: 0
+    activeLoadSeq: 0,
+    activeMediaSeq: 0
 };
 
 const getSafeId = (str) => {
@@ -32,7 +59,39 @@ const getSafeId = (str) => {
     return btoa(binString).replace(/[^a-zA-Z0-9]/g, '');
 };
 
-async function apiFetch(action, params = {}) {
+const getChatKey = (folders) => folders.join('\0');
+
+function lruGet(map, key) {
+    if (!map.has(key)) return undefined;
+    const val = map.get(key);
+    map.delete(key);
+    map.set(key, val);
+    return val;
+}
+
+function lruSet(map, key, value, maxSize) {
+    if (map.has(key)) map.delete(key);
+    map.set(key, value);
+    if (map.size > maxSize) {
+        const oldestKey = map.keys().next().value;
+        map.delete(oldestKey);
+    }
+}
+
+function isDrawerVisible() {
+    const drawer = document.getElementById('mediaDrawer');
+    if (!drawer) return false;
+    return window.innerWidth > 768 || drawer.classList.contains('active');
+}
+
+function abortController(ctrl) {
+    if (ctrl) {
+        try { ctrl.abort(); } catch (_) {}
+    }
+    return null;
+}
+
+async function apiFetch(action, params = {}, signal = undefined) {
     const url = new URLSearchParams();
     url.set('action', action);
 
@@ -48,7 +107,8 @@ async function apiFetch(action, params = {}) {
     const res = await fetch(`api.php?${url.toString()}`, {
         headers: {
             'X-Chronicle-Token': SCAN_TOKEN
-        }
+        },
+        signal
     });
 
     if (!res.ok) {
@@ -65,6 +125,7 @@ window.closeMobileChat = () => {
     if (drawer) drawer.classList.remove('active');
     const searchBox = document.getElementById('msgSearch');
     if (searchBox) searchBox.value = '';
+    searchAbortController = abortController(searchAbortController);
     renderState.isSearching = false;
 };
 
@@ -73,12 +134,115 @@ window.toggleDrawer = () => {
     if (!drawer) return;
     const isOpening = !drawer.classList.contains('active');
     drawer.classList.toggle('active');
-    if (isOpening) {
+    if (isOpening && currentChatID && renderState.drawerDirty) {
         renderMediaDrawer(true);
     }
 };
 
+function initVideoObserver() {
+    const root = document.getElementById('drawerContent');
+    if (!root || !('IntersectionObserver' in window)) return;
+
+    videoObserver = new IntersectionObserver((entries) => {
+        entries.forEach(entry => {
+            if (!entry.isIntersecting) return;
+            const video = entry.target;
+            if (!video.src && video.dataset.src) {
+                video.preload = 'metadata';
+                video.src = video.dataset.src;
+            }
+            videoObserver.unobserve(video);
+        });
+    }, {
+        root,
+        rootMargin: '150px 0px'
+    });
+}
+
+function observeLazyVideos(container) {
+    if (!container) return;
+    const videos = container.querySelectorAll('video[data-src]');
+    if (!videoObserver) {
+        // Fallback for very old browsers without IntersectionObserver
+        videos.forEach(v => {
+            if (!v.src && v.dataset.src) {
+                v.preload = 'metadata';
+                v.src = v.dataset.src;
+            }
+        });
+        return;
+    }
+    videos.forEach(v => {
+        if (!v.src) videoObserver.observe(v);
+    });
+}
+
+function setupEventDelegation() {
+    const msgContainer = document.getElementById('messageContainer');
+    if (msgContainer) {
+        msgContainer.addEventListener('click', (e) => {
+            const searchItem = e.target.closest('.search-result-item');
+            if (searchItem && searchItem.dataset.id) {
+                window.jumpToMessage(Number(searchItem.dataset.id));
+                return;
+            }
+
+            const img = e.target.closest('.media-container img');
+            if (img && img.src) {
+                window.open(img.src, '_blank');
+            }
+        });
+    }
+
+    const drawerContent = document.getElementById('drawerContent');
+    if (drawerContent) {
+        drawerContent.addEventListener('click', (e) => {
+            const menuItem = e.target.closest('.ctx-menu-item');
+            if (menuItem) {
+                e.stopPropagation();
+                const action = menuItem.dataset.action;
+                const path = menuItem.dataset.path;
+                const filename = menuItem.dataset.filename || '';
+                const menu = menuItem.closest('.ctx-menu');
+                if (menu) menu.style.display = 'none';
+
+                if (action === 'open' && path) {
+                    window.openVideo(path);
+                } else if (action === 'download' && path) {
+                    window.downloadFile(path, filename);
+                }
+                return;
+            }
+
+            const menuBtn = e.target.closest('.video-menu-btn');
+            if (menuBtn) {
+                const vidItem = menuBtn.closest('.video-item');
+                if (vidItem && vidItem.dataset.vidId) {
+                    window.toggleMenu(e, vidItem.dataset.vidId);
+                }
+                return;
+            }
+
+            const playBtn = e.target.closest('.mini-play-btn');
+            if (playBtn) {
+                const vidItem = playBtn.closest('.video-item');
+                if (vidItem && vidItem.dataset.vidId) {
+                    window.playPreview(vidItem.dataset.vidId);
+                }
+                return;
+            }
+
+            const img = e.target.closest('.grid-item img');
+            if (img && img.src) {
+                window.open(img.src, '_blank');
+            }
+        });
+    }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
+    initVideoObserver();
+    setupEventDelegation();
     initApp();
 
     const contactSearch = document.getElementById('contactSearch');
@@ -96,8 +260,30 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    document.getElementById('messageContainer').addEventListener('scroll', handleMessageScroll);
-    document.getElementById('drawerContent').addEventListener('scroll', handleMediaScroll);
+    document.getElementById('messageContainer').addEventListener('scroll', () => {
+        if (msgScrollTicking) return;
+        msgScrollTicking = true;
+        requestAnimationFrame(() => {
+            msgScrollTicking = false;
+            handleMessageScroll();
+        });
+    }, { passive: true });
+
+    document.getElementById('drawerContent').addEventListener('scroll', () => {
+        if (mediaScrollTicking) return;
+        mediaScrollTicking = true;
+        requestAnimationFrame(() => {
+            mediaScrollTicking = false;
+            handleMediaScroll();
+        });
+    }, { passive: true });
+
+    // If resizing from mobile to desktop while drawer was deferred, populate it now
+    window.addEventListener('resize', () => {
+        if (window.innerWidth > 768 && currentChatID && renderState.drawerDirty) {
+            renderMediaDrawer(true);
+        }
+    });
 });
 
 async function initApp() {
@@ -205,10 +391,43 @@ async function initApp() {
     }
 }
 
+function stopActivePreview() {
+    if (activePreviewTimeout) {
+        clearTimeout(activePreviewTimeout);
+        activePreviewTimeout = null;
+    }
+    if (activePreviewVideo) {
+        activePreviewVideo.pause();
+        activePreviewVideo.currentTime = 0;
+        if (activePreviewVideo.nextElementSibling) {
+            activePreviewVideo.nextElementSibling.style.display = 'flex';
+        }
+        activePreviewVideo = null;
+    }
+}
+
+function applyLatestChatData(container, data) {
+    renderState.firstCursor = data.first_cursor;
+    renderState.lastCursor = data.last_cursor;
+    renderState.hasMoreBefore = data.has_more_before;
+    renderState.hasMoreAfter = data.has_more_after;
+    lastRenderedSourceFolder = null;
+
+    container.innerHTML = '';
+    renderMessageChunk(data.messages, 'bottom');
+    container.scrollTop = container.scrollHeight;
+}
+
 async function openChatSession(displayID, folders) {
     currentChatID = displayID;
     currentFolders = folders;
+    const chatKey = getChatKey(folders);
     const loadSeq = ++renderState.activeLoadSeq;
+
+    chatAbortController = abortController(chatAbortController);
+    searchAbortController = abortController(searchAbortController);
+    mediaAbortController = abortController(mediaAbortController);
+    stopActivePreview();
 
     // Slide chat into view on mobile
     const chatArea = document.getElementById('chatArea');
@@ -225,9 +444,11 @@ async function openChatSession(displayID, folders) {
     renderState.isLoadingMsgs = true;
     renderState.mediaOffset = 0;
     renderState.mediaHasMore = false;
+    renderState.mediaLoading = false;
+    renderState.drawerDirty = true;
     lastRenderedSourceFolder = null;
 
-    document.querySelectorAll('.chat-item').forEach(el => el.classList.remove('active'));
+    document.querySelectorAll('.chat-item.active').forEach(el => el.classList.remove('active'));
     const activeItem = document.getElementById(`chat-item-${getSafeId(displayID)}`);
     if (activeItem) {
         activeItem.classList.add('active');
@@ -246,34 +467,44 @@ async function openChatSession(displayID, folders) {
     tabs.forEach(t => t.classList.remove('active'));
     if (tabs.length > 0) tabs[0].classList.add('active');
 
+    // Clear drawer immediately so old chat's media doesn't linger
+    if (videoObserver) videoObserver.disconnect();
+    const drawerContent = document.getElementById('drawerContent');
+    if (drawerContent) drawerContent.innerHTML = '';
+
     const container = document.getElementById('messageContainer');
+    const cached = lruGet(chatLatestCache, chatKey);
+
+    if (cached) {
+        applyLatestChatData(container, cached);
+        renderState.isLoadingMsgs = false;
+        if (isDrawerVisible()) {
+            renderMediaDrawer(true);
+        }
+        return;
+    }
+
     container.innerHTML = '<div class="loading-indicator">Loading chat...</div>';
+    chatAbortController = new AbortController();
 
     try {
         const data = await apiFetch('messages', {
             folders: currentFolders,
             dir: 'latest',
             limit: MSG_CHUNK_SIZE
-        });
+        }, chatAbortController.signal);
 
         if (loadSeq !== renderState.activeLoadSeq) return;
 
-        renderState.firstCursor = data.first_cursor;
-        renderState.lastCursor = data.last_cursor;
-        renderState.hasMoreBefore = data.has_more_before;
-        renderState.hasMoreAfter = data.has_more_after;
+        lruSet(chatLatestCache, chatKey, data, MAX_CHAT_CACHE);
+        applyLatestChatData(container, data);
 
-        container.innerHTML = '';
-        renderMessageChunk(data.messages, 'bottom');
-        container.scrollTop = container.scrollHeight;
-
-        setTimeout(() => {
-            if (loadSeq === renderState.activeLoadSeq) {
-                renderMediaDrawer(true);
-            }
-        }, 100);
+        // Only load media drawer immediately if visible (desktop)
+        if (isDrawerVisible()) {
+            renderMediaDrawer(true);
+        }
     } catch (err) {
-        if (loadSeq !== renderState.activeLoadSeq) return;
+        if (err.name === 'AbortError' || loadSeq !== renderState.activeLoadSeq) return;
         console.error('Failed to load chat:', err);
         container.innerHTML = '<div class="loading-indicator">Failed to load chat.</div>';
     } finally {
@@ -306,6 +537,9 @@ window.jumpToMessage = async (msgId) => {
     if (!currentChatID || !currentFolders.length) return;
     const loadSeq = ++renderState.activeLoadSeq;
 
+    chatAbortController = abortController(chatAbortController);
+    searchAbortController = abortController(searchAbortController);
+
     renderState.isSearching = false;
     renderState.isHistoryView = true;
     renderState.isLoadingMsgs = true;
@@ -315,12 +549,14 @@ window.jumpToMessage = async (msgId) => {
     const container = document.getElementById('messageContainer');
     container.innerHTML = '<div class="loading-indicator">Jumping to message...</div>';
 
+    chatAbortController = new AbortController();
+
     try {
         const data = await apiFetch('around', {
             folders: currentFolders,
             msg_id: msgId,
             limit: MSG_CHUNK_SIZE
-        });
+        }, chatAbortController.signal);
 
         if (loadSeq !== renderState.activeLoadSeq) return;
 
@@ -341,7 +577,7 @@ window.jumpToMessage = async (msgId) => {
 
         updateJumpButton();
     } catch (err) {
-        if (loadSeq !== renderState.activeLoadSeq) return;
+        if (err.name === 'AbortError' || loadSeq !== renderState.activeLoadSeq) return;
         console.error('Failed to jump to message:', err);
         container.innerHTML = '<div class="loading-indicator">Failed to load message.</div>';
     } finally {
@@ -370,9 +606,11 @@ async function handleMessageScroll() {
     const container = document.getElementById('messageContainer');
     const loadSeq = renderState.activeLoadSeq;
 
-    // Load older messages when near top
     if (container.scrollTop <= 40 && renderState.hasMoreBefore && renderState.firstCursor) {
         renderState.isLoadingMsgs = true;
+        chatAbortController = abortController(chatAbortController);
+        chatAbortController = new AbortController();
+
         try {
             const c = renderState.firstCursor;
             const data = await apiFetch('messages', {
@@ -382,7 +620,7 @@ async function handleMessageScroll() {
                 cursor_ts: c.ts,
                 cursor_seq: c.seq,
                 cursor_id: c.id
-            });
+            }, chatAbortController.signal);
             if (loadSeq !== renderState.activeLoadSeq) return;
 
             if (data.messages.length > 0) {
@@ -392,20 +630,23 @@ async function handleMessageScroll() {
             renderState.hasMoreBefore = data.has_more_before;
             pruneDOM('bottom');
         } catch (err) {
-            console.error('Failed loading older messages:', err);
+            if (err.name !== 'AbortError') {
+                console.error('Failed loading older messages:', err);
+            }
         } finally {
             if (loadSeq === renderState.activeLoadSeq) {
                 renderState.isLoadingMsgs = false;
             }
         }
-    }
-    // Load newer messages when near bottom
-    else if (
+    } else if (
         container.scrollHeight - container.scrollTop <= container.clientHeight + 100 &&
         renderState.hasMoreAfter &&
         renderState.lastCursor
     ) {
         renderState.isLoadingMsgs = true;
+        chatAbortController = abortController(chatAbortController);
+        chatAbortController = new AbortController();
+
         try {
             const c = renderState.lastCursor;
             const data = await apiFetch('messages', {
@@ -415,7 +656,7 @@ async function handleMessageScroll() {
                 cursor_ts: c.ts,
                 cursor_seq: c.seq,
                 cursor_id: c.id
-            });
+            }, chatAbortController.signal);
             if (loadSeq !== renderState.activeLoadSeq) return;
 
             if (data.messages.length > 0) {
@@ -425,7 +666,9 @@ async function handleMessageScroll() {
             renderState.hasMoreAfter = data.has_more_after;
             pruneDOM('top');
         } catch (err) {
-            console.error('Failed loading newer messages:', err);
+            if (err.name !== 'AbortError') {
+                console.error('Failed loading newer messages:', err);
+            }
         } finally {
             if (loadSeq === renderState.activeLoadSeq) {
                 renderState.isLoadingMsgs = false;
@@ -462,7 +705,6 @@ function pruneDOM(direction) {
             if (el.classList.contains('msg')) removedMsgs++;
             el.remove();
         }
-        // Clean stray leading dividers handled by next prepend
         container.scrollTop = Math.max(0, container.scrollTop - removedHeight);
 
         const firstMsg = container.querySelector('.msg');
@@ -566,83 +808,136 @@ function handleMediaScroll() {
     }
 }
 
+function buildMediaItemsHTML(items, tab) {
+    let html = '';
+    items.forEach(item => {
+        const safeId = getSafeId(`${item.folder}/${item.filename}`);
+        const safePath = escapeHTML(item.path);
+        const safeFilename = escapeHTML(item.filename);
+
+        if (tab === 'images') {
+            html += `<div class="grid-item">
+                        <div class="grid-content">
+                            <img src="${safePath}" loading="lazy">
+                        </div>
+                     </div>`;
+        } else if (tab === 'videos') {
+            html += `<div class="grid-item video-item" id="vid-${safeId}" data-vid-id="${safeId}">
+                        <div class="grid-content">
+                            <video data-src="${safePath}#t=0.1" preload="none" muted playsinline></video>
+                            <div class="mini-play-btn">▶</div>
+                        </div>
+                        <button class="item-menu-btn video-menu-btn">⋮</button>
+                        <div class="ctx-menu" id="menu-${safeId}" style="display:none;">
+                            <button class="ctx-menu-item" data-action="open" data-path="${safePath}">Full Screen</button>
+                            <button class="ctx-menu-item" data-action="download" data-path="${safePath}" data-filename="${safeFilename}">Download</button>
+                        </div>
+                     </div>`;
+        } else {
+            html += `<a href="${safePath}" target="_blank" class="doc-card">
+                        <div class="doc-icon">${escapeHTML(item.ext)}</div>
+                        <span>${safeFilename}</span>
+                     </a>`;
+        }
+    });
+    return html;
+}
+
 async function renderMediaDrawer(reset = false) {
     if (!currentChatID || !currentFolders.length) return;
     const container = document.getElementById('drawerContent');
     if (!container) return;
 
+    const chatKey = getChatKey(currentFolders);
+    const activeTab = currentTab;
+    const cacheKey = `${chatKey}::${activeTab}`;
+
     if (reset) {
-        container.innerHTML = '';
+        stopActivePreview();
+        if (videoObserver) videoObserver.disconnect();
+        mediaAbortController = abortController(mediaAbortController);
+        renderState.mediaLoading = false;
+        renderState.drawerDirty = false;
         renderState.mediaOffset = 0;
         renderState.mediaHasMore = true;
-        if (currentTab === 'images' || currentTab === 'videos') {
+        container.innerHTML = '';
+        container.scrollTop = 0;
+
+        if (activeTab === 'images' || activeTab === 'videos') {
             container.className = 'drawer-content media-grid';
         } else {
             container.className = 'drawer-content doc-list';
+        }
+
+        // Serve cached tab immediately if available
+        const cached = lruGet(mediaCache, cacheKey);
+        if (cached) {
+            renderState.mediaOffset = cached.offset;
+            renderState.mediaHasMore = cached.hasMore;
+
+            if (cached.items.length === 0) {
+                container.innerHTML = `<div class="empty-drawer-msg">No ${activeTab} found in this chat</div>`;
+                return;
+            }
+
+            container.insertAdjacentHTML('beforeend', buildMediaItemsHTML(cached.items, activeTab));
+            if (activeTab === 'videos') observeLazyVideos(container);
+            return;
         }
     }
 
     if (renderState.mediaLoading || !renderState.mediaHasMore) return;
 
-    const loadSeq = renderState.activeLoadSeq;
-    const activeTab = currentTab;
+    const mediaSeq = ++renderState.activeMediaSeq;
+    const chunkSize = MEDIA_CHUNK_SIZES[activeTab] || 30;
     renderState.mediaLoading = true;
+    mediaAbortController = new AbortController();
 
     try {
         const data = await apiFetch('media', {
             folders: currentFolders,
             type: activeTab,
-            limit: MEDIA_CHUNK_SIZE,
+            limit: chunkSize,
             offset: renderState.mediaOffset
-        });
+        }, mediaAbortController.signal);
 
-        if (loadSeq !== renderState.activeLoadSeq || activeTab !== currentTab) return;
+        if (mediaSeq !== renderState.activeMediaSeq || activeTab !== currentTab) return;
 
         const items = data.items || [];
         renderState.mediaHasMore = Boolean(data.has_more);
         renderState.mediaOffset += items.length;
 
+        const existing = lruGet(mediaCache, cacheKey) || { items: [], offset: 0, hasMore: true };
+        const updatedCache = {
+            items: reset ? items.slice() : existing.items.concat(items),
+            offset: renderState.mediaOffset,
+            hasMore: renderState.mediaHasMore
+        };
+        lruSet(mediaCache, cacheKey, updatedCache, MAX_MEDIA_CACHE);
+
         if (items.length === 0 && reset) {
-            container.innerHTML = `<div style="padding:40px 16px; text-align:center; color:var(--text-secondary); width:100%; grid-column:1/-1;">No ${activeTab} found in this chat</div>`;
+            container.innerHTML = `<div class="empty-drawer-msg">No ${activeTab} found in this chat</div>`;
             return;
         }
 
-        let html = '';
-        items.forEach(item => {
-            const safeId = getSafeId(`${item.folder}/${item.filename}`);
-
-            if (activeTab === 'images') {
-                html += `<div class="grid-item">
-                            <div class="grid-content">
-                                <img src="${item.path}" loading="lazy" onclick="window.open('${item.path}')">
-                            </div>
-                         </div>`;
-            } else if (activeTab === 'videos') {
-                html += `<div class="grid-item video-item" id="vid-${safeId}">
-                            <div class="grid-content">
-                                <video src="${item.path}#t=0.1" preload="metadata" muted playsinline></video>
-                                <div class="mini-play-btn" onclick="window.playPreview('${safeId}')">▶</div>
-                            </div>
-                            <button class="item-menu-btn video-menu-btn" onclick="window.toggleMenu(event, '${safeId}')">⋮</button>
-                            <div class="ctx-menu" id="menu-${safeId}" style="display:none;">
-                                <button class="ctx-menu-item" onclick="window.openVideo('${item.path}')">Full Screen</button>
-                                <button class="ctx-menu-item" onclick="window.downloadFile('${item.path}', '${item.filename.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')">Download</button>
-                            </div>
-                         </div>`;
-            } else {
-                html += `<a href="${item.path}" target="_blank" class="doc-card">
-                            <div class="doc-icon">${escapeHTML(item.ext)}</div>
-                            <span>${escapeHTML(item.filename)}</span>
-                         </a>`;
-            }
-        });
-
-        container.insertAdjacentHTML('beforeend', html);
+        container.insertAdjacentHTML('beforeend', buildMediaItemsHTML(items, activeTab));
+        if (activeTab === 'videos') observeLazyVideos(container);
     } catch (err) {
-        console.error('Failed loading media drawer:', err);
+        if (err.name !== 'AbortError') {
+            console.error('Failed loading media drawer:', err);
+        }
     } finally {
-        if (loadSeq === renderState.activeLoadSeq) {
+        if (mediaSeq === renderState.activeMediaSeq) {
             renderState.mediaLoading = false;
+            // If tall screen didn't overflow yet and more items exist, fetch next page so user can scroll
+            if (
+                activeTab === currentTab &&
+                renderState.mediaHasMore &&
+                container.children.length > 0 &&
+                container.scrollHeight <= container.clientHeight + 20
+            ) {
+                renderMediaDrawer(false);
+            }
         }
     }
 }
@@ -654,27 +949,26 @@ window.playPreview = (id) => {
     const btn = container.querySelector('.mini-play-btn');
 
     if (video.paused) {
-        document.querySelectorAll('video').forEach(v => {
-            if (v !== video) {
-                v.pause();
-                v.currentTime = 0;
-                if (v.nextElementSibling) v.nextElementSibling.style.display = 'flex';
-            }
-        });
+        stopActivePreview();
+
+        // Ensure lazy video src is attached if clicked before IntersectionObserver fired
+        if (!video.src && video.dataset.src) {
+            video.src = video.dataset.src;
+        }
 
         video.currentTime = 0;
         video.muted = true;
+        activePreviewVideo = video;
         video.play().then(() => {
-            btn.style.display = 'none';
-            setTimeout(() => {
-                video.pause();
-                video.currentTime = 0;
-                btn.style.display = 'flex';
+            if (btn) btn.style.display = 'none';
+            activePreviewTimeout = setTimeout(() => {
+                if (activePreviewVideo === video) stopActivePreview();
             }, 5000);
-        }).catch(() => {});
+        }).catch(() => {
+            if (activePreviewVideo === video) activePreviewVideo = null;
+        });
     } else {
-        video.pause();
-        btn.style.display = 'flex';
+        stopActivePreview();
     }
 };
 
@@ -683,6 +977,7 @@ window.toggleMenu = (event, id) => {
 
     const allMenus = document.querySelectorAll('.ctx-menu');
     const targetMenu = document.getElementById(`menu-${id}`);
+    if (!targetMenu) return;
 
     allMenus.forEach(m => {
         if (m !== targetMenu) m.style.display = 'none';
@@ -691,6 +986,11 @@ window.toggleMenu = (event, id) => {
     if (targetMenu.style.display === 'none') {
         if (event && event.currentTarget) {
             const btnRect = event.currentTarget.getBoundingClientRect();
+            targetMenu.style.top = (btnRect.bottom + 5) + 'px';
+            targetMenu.style.right = (window.innerWidth - btnRect.right) + 'px';
+            targetMenu.style.left = 'auto';
+        } else if (event && event.target) {
+            const btnRect = event.target.getBoundingClientRect();
             targetMenu.style.top = (btnRect.bottom + 5) + 'px';
             targetMenu.style.right = (window.innerWidth - btnRect.right) + 'px';
             targetMenu.style.left = 'auto';
@@ -723,6 +1023,7 @@ window.downloadFile = (path, name) => {
 };
 
 window.switchTab = (el, tab) => {
+    if (currentTab === tab && !renderState.drawerDirty) return;
     currentTab = tab;
     document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
     if (el) el.classList.add('active');
@@ -740,6 +1041,9 @@ window.toggleMerge = (event, baseName) => {
         document.getElementById('chatTitle').innerText = 'Select a Chat';
         currentChatID = null;
         currentFolders = [];
+        renderState.drawerDirty = false;
+        const drawerContent = document.getElementById('drawerContent');
+        if (drawerContent) drawerContent.innerHTML = '';
     }
 
     renderSidebar(globalSidebarEntries);
@@ -749,9 +1053,17 @@ async function handleSearch(query) {
     if (!currentChatID || !currentFolders.length) return;
     const container = document.getElementById('messageContainer');
 
+    searchAbortController = abortController(searchAbortController);
+
     if (!query) {
         renderState.isSearching = false;
-        if (globalValidGroups[currentChatID]) {
+        const cached = lruGet(chatLatestCache, getChatKey(currentFolders));
+        if (cached) {
+            chatAbortController = abortController(chatAbortController);
+            renderState.isHistoryView = false;
+            applyLatestChatData(container, cached);
+            updateJumpButton();
+        } else if (globalValidGroups[currentChatID]) {
             loadMergedChat(currentChatID);
         } else {
             loadChat(currentChatID);
@@ -762,13 +1074,14 @@ async function handleSearch(query) {
     const loadSeq = ++renderState.activeLoadSeq;
     renderState.isSearching = true;
     container.innerHTML = '<div class="loading-indicator">Searching history...</div>';
+    searchAbortController = new AbortController();
 
     try {
         const data = await apiFetch('search', {
             folders: currentFolders,
             q: query,
             limit: 250
-        });
+        }, searchAbortController.signal);
 
         if (loadSeq !== renderState.activeLoadSeq) return;
 
@@ -796,7 +1109,7 @@ async function handleSearch(query) {
             const senderHtml = `<span class="sender-name ${isMe ? 'sender-me' : ''}" style="color:${isMe ? 'inherit' : senderColor}; opacity: ${isMe ? 0.8 : 1}">${escapeHTML(msg.sender)}</span>`;
 
             html += `
-                <div class="msg ${isMe ? 'msg-me' : 'msg-them'} search-result-item" onclick="window.jumpToMessage(${msg.id})">
+                <div class="msg ${isMe ? 'msg-me' : 'msg-them'} search-result-item" data-id="${msg.id}">
                     ${senderHtml}
                     ${content}
                     <div class="msg-meta">${escapeHTML(msg.time)} - ${escapeHTML(msg.date)}</div>
@@ -820,7 +1133,7 @@ async function handleSearch(query) {
             container.appendChild(notice);
         }
     } catch (err) {
-        if (loadSeq !== renderState.activeLoadSeq) return;
+        if (err.name === 'AbortError' || loadSeq !== renderState.activeLoadSeq) return;
         console.error('Search error:', err);
         container.innerHTML = '<div class="loading-indicator">Search failed.</div>';
     }
@@ -860,7 +1173,7 @@ function formatMessageContent(msg) {
     if (msg.mediaType === 'image') {
         return `
             <div class="media-container">
-                <img src="${fullPath}" loading="lazy" onclick="window.open('${fullPath}')">
+                <img src="${fullPath}" loading="lazy">
             </div>
             ${safeCleanText}
         `;
@@ -888,6 +1201,9 @@ function renderSidebar(entries) {
     const listContainer = document.getElementById('chatList');
     if (!listContainer) return;
     listContainer.innerHTML = '';
+    sidebarIndex = [];
+
+    const fragment = document.createDocumentFragment();
 
     entries.forEach(entry => {
         if (entry.type === 'standalone') {
@@ -903,7 +1219,13 @@ function renderSidebar(entries) {
                 <div class="chat-info"><h4>${escapeHTML(entry.id)}</h4><p>${escapeHTML(preview)}</p></div>
                 <div style="font-size:11px; color:#666;">${escapeHTML(dateStr)}</div>
             `;
-            listContainer.appendChild(div);
+            fragment.appendChild(div);
+            sidebarIndex.push({
+                el: div,
+                nameLower: entry.id.toLowerCase(),
+                groupContainer: null,
+                isHeader: false
+            });
         } else if (entry.type === 'group') {
             const isMerged = localStorage.getItem(`chronicle_merge_${entry.id}`) === 'true';
 
@@ -937,6 +1259,13 @@ function renderSidebar(entries) {
             `;
             groupContainer.appendChild(headerDiv);
 
+            const groupEntry = {
+                container: groupContainer,
+                headerEl: headerDiv,
+                headerNameLower: entry.id.toLowerCase(),
+                siblings: []
+            };
+
             if (!isMerged) {
                 const siblingsContainer = document.createElement('div');
                 siblingsContainer.className = 'group-siblings';
@@ -953,24 +1282,50 @@ function renderSidebar(entries) {
                         <div style="font-size:11px; color:#666;">${escapeHTML(stats.lastDate)}</div>
                     `;
                     siblingsContainer.appendChild(siblingDiv);
+                    groupEntry.siblings.push({
+                        el: siblingDiv,
+                        nameLower: f.id.toLowerCase()
+                    });
                 });
                 groupContainer.appendChild(siblingsContainer);
             }
 
-            listContainer.appendChild(groupContainer);
+            fragment.appendChild(groupContainer);
+            sidebarIndex.push({
+                el: groupContainer,
+                isGroup: true,
+                group: groupEntry
+            });
         }
     });
+
+    listContainer.appendChild(fragment);
 }
 
 function filterContacts(query) {
-    const items = document.querySelectorAll('.chat-item');
-    items.forEach(item => {
-        const h4 = item.querySelector('h4');
-        if (h4) {
-            const name = h4.innerText.toLowerCase();
-            item.style.display = name.includes(query.toLowerCase()) ? 'flex' : 'none';
+    const q = query.trim().toLowerCase();
+
+    for (let i = 0; i < sidebarIndex.length; i++) {
+        const item = sidebarIndex[i];
+        if (!item.isGroup) {
+            item.el.style.display = (!q || item.nameLower.includes(q)) ? 'flex' : 'none';
+            continue;
         }
-    });
+
+        const g = item.group;
+        const headerMatches = !q || g.headerNameLower.includes(q);
+        let anySiblingMatches = false;
+
+        for (let j = 0; j < g.siblings.length; j++) {
+            const sib = g.siblings[j];
+            const show = !q || sib.nameLower.includes(q);
+            sib.el.style.display = show ? 'flex' : 'none';
+            if (show) anySiblingMatches = true;
+        }
+
+        g.headerEl.style.display = headerMatches ? 'flex' : 'none';
+        g.container.style.display = (headerMatches || anySiblingMatches) ? 'block' : 'none';
+    }
 }
 
 function stringToColor(str) {
