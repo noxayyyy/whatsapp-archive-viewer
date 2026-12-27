@@ -349,26 +349,54 @@ function handleSearch(PDO $pdo): void {
     $ftsRow = $pdo->query("SELECT value FROM meta WHERE key = 'fts_enabled'")->fetchColumn();
     $ftsEnabled = ($ftsRow === '1');
 
-    // Use FTS5 for word/prefix queries; fall back to LIKE for symbols/emojis/punctuation
-    $useFts = $ftsEnabled && preg_match('/^[\p{L}\p{N}\s]+$/u', $query) === 1;
+    // Only use FTS5 for word queries where every token is >= 3 chars
+    $tokens = preg_split('/\s+/u', $query, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+    $allTokensLongEnough = !empty($tokens);
+    foreach ($tokens as $t) {
+        $len = function_exists('mb_strlen') ? mb_strlen($t, 'UTF-8') : strlen($t);
+        if ($len < 3) {
+            $allTokensLongEnough = false;
+            break;
+        }
+    }
+
+    $useFts = $ftsEnabled
+        && $allTokensLongEnough
+        && preg_match('/^[\p{L}\p{N}\s]+$/u', $query) === 1;
+
     $rows = [];
 
     if ($useFts) {
-        $tokens = preg_split('/\s+/u', $query, -1, PREG_SPLIT_NO_EMPTY);
+        // Exact match for 3-char tokens; prefix match only for 4+ char tokens
         $ftsQuery = implode(' ', array_map(function ($t) {
-            return '"' . str_replace('"', '""', $t) . '"*';
+            $len = function_exists('mb_strlen') ? mb_strlen($t, 'UTF-8') : strlen($t);
+            $safe = '"' . str_replace('"', '""', $t) . '"';
+            return $len >= 4 ? $safe . '*' : $safe;
         }, $tokens));
 
         try {
-            $sql = "SELECT m.*
-                    FROM messages_fts f
-                    JOIN messages m ON m.id = f.rowid
-                    WHERE f.messages_fts MATCH ? AND m.chat_id IN ($in)
-                    ORDER BY m.timestamp DESC, m.seq DESC, m.id DESC
-                    LIMIT ?";
-            $stmt = $pdo->prepare($sql);
-            $stmt->execute(array_merge([$ftsQuery], $folders, [$fetchLimit]));
-            $rows = $stmt->fetchAll();
+            // Fast cardinality probe: avoid sorting huge match sets via FTS5 JOIN
+            $probeStmt = $pdo->prepare("
+                SELECT COUNT(*) FROM (
+                    SELECT 1 FROM messages_fts WHERE messages_fts MATCH ? LIMIT 5001
+                )
+            ");
+            $probeStmt->execute([$ftsQuery]);
+            $hitCount = (int)$probeStmt->fetchColumn();
+
+            if ($hitCount > 5000) {
+                $useFts = false; // Fall back to backward newest-first LIKE scan
+            } else {
+                $sql = "SELECT m.*
+                        FROM messages_fts f
+                        JOIN messages m ON m.id = f.rowid
+                        WHERE f.messages_fts MATCH ? AND m.chat_id IN ($in)
+                        ORDER BY m.timestamp DESC, m.seq DESC, m.id DESC
+                        LIMIT ?";
+                $stmt = $pdo->prepare($sql);
+                $stmt->execute(array_merge([$ftsQuery], $folders, [$fetchLimit]));
+                $rows = $stmt->fetchAll();
+            }
         } catch (Throwable $e) {
             $useFts = false;
         }
