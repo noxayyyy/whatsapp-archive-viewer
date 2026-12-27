@@ -1,8 +1,9 @@
 <?php
 header('Content-Type: application/json; charset=utf-8');
 
-// Replace/adjust to match how your server supplies the token (matching config.js)
-$expectedToken = getenv('SCAN_TOKEN') ?: getenv('TOKEN') ?: '';
+require_once __DIR__ . '/config.php';
+
+$expectedToken = SCAN_TOKEN;
 $providedToken = $_SERVER['HTTP_X_CHRONICLE_TOKEN'] ?? '';
 
 if ($expectedToken === '' || !hash_equals($expectedToken, $providedToken)) {
