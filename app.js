@@ -101,9 +101,13 @@ function lruSet(map, key, value, maxSize) {
 }
 
 function isDrawerVisible() {
+    const app = document.querySelector('.app-container');
     const drawer = document.getElementById('mediaDrawer');
     if (!drawer) return false;
-    return window.innerWidth > 768 || drawer.classList.contains('active');
+    if (window.innerWidth > 768) {
+        return !(app && app.classList.contains('drawer-collapsed'));
+    }
+    return drawer.classList.contains('active');
 }
 
 function abortController(ctrl) {
@@ -440,9 +444,27 @@ window.closeMobileChat = () => {
     renderState.isSearching = false;
 };
 
+window.toggleSidebar = () => {
+    const app = document.querySelector('.app-container');
+    if (!app || window.innerWidth <= 768) return;
+    const isCollapsed = app.classList.toggle('sidebar-collapsed');
+    localStorage.setItem('chronicle_sidebar_collapsed', isCollapsed ? 'true' : 'false');
+};
+
 window.toggleDrawer = () => {
+    const app = document.querySelector('.app-container');
     const drawer = document.getElementById('mediaDrawer');
     if (!drawer) return;
+
+    if (window.innerWidth > 768 && app) {
+        const isCollapsed = app.classList.toggle('drawer-collapsed');
+        localStorage.setItem('chronicle_drawer_collapsed', isCollapsed ? 'true' : 'false');
+        if (!isCollapsed && currentChatID && renderState.drawerDirty) {
+            renderMediaDrawer(true);
+        }
+        return;
+    }
+
     const isOpening = !drawer.classList.contains('active');
     drawer.classList.toggle('active');
     if (isOpening && currentChatID && renderState.drawerDirty) {
@@ -606,7 +628,7 @@ function setupEventDelegation() {
             if (menuBtn) {
                 const vidItem = menuBtn.closest('.video-item');
                 if (vidItem && vidItem.dataset.vidId) {
-                    window.toggleMenu(e, vidItem.dataset.vidId);
+                    window.toggleMenu(e, vidItem.dataset.vidId, menuBtn);
                 }
                 return;
             }
@@ -640,6 +662,17 @@ document.addEventListener('DOMContentLoaded', () => {
     setupLightbox();
     initVideoObserver();
     setupEventDelegation();
+
+	const appContainer = document.querySelector('.app-container');
+    if (appContainer) {
+        if (localStorage.getItem('chronicle_sidebar_collapsed') === 'true') {
+            appContainer.classList.add('sidebar-collapsed');
+        }
+        if (localStorage.getItem('chronicle_drawer_collapsed') === 'true') {
+            appContainer.classList.add('drawer-collapsed');
+        }
+    }
+
     initApp();
 
     const contactSearch = document.getElementById('contactSearch');
@@ -1389,7 +1422,7 @@ window.playPreview = (id) => {
     }
 };
 
-window.toggleMenu = (event, id) => {
+window.toggleMenu = (event, id, anchorEl = null) => {
     if (event) event.stopPropagation();
 
     const allMenus = document.querySelectorAll('.ctx-menu');
@@ -1400,26 +1433,52 @@ window.toggleMenu = (event, id) => {
         if (m !== targetMenu) m.style.display = 'none';
     });
 
-    if (targetMenu.style.display === 'none') {
-        const anchor = (event && (event.currentTarget || event.target));
-        if (anchor) {
-            const btnRect = anchor.getBoundingClientRect();
-            targetMenu.style.top = (btnRect.bottom + 5) + 'px';
-            targetMenu.style.right = (window.innerWidth - btnRect.right) + 'px';
-            targetMenu.style.left = 'auto';
-        }
-
-        targetMenu.style.display = 'block';
-        const menuRect = targetMenu.getBoundingClientRect();
-        if (menuRect.bottom > window.innerHeight) {
-            targetMenu.style.top = (window.innerHeight - menuRect.height) + 'px';
-        }
-        if (menuRect.left < 0) {
-            targetMenu.style.right = (window.innerWidth - menuRect.width) + 'px';
-        }
-    } else {
+    if (targetMenu.style.display !== 'none') {
         targetMenu.style.display = 'none';
+        return;
     }
+
+    const anchor = anchorEl || (event && event.target.closest('.video-menu-btn'));
+    if (!anchor) return;
+
+    // Account for transformed ancestor containing block on mobile
+    const drawer = document.getElementById('mediaDrawer');
+    let offsetTop = 0;
+    let offsetLeft = 0;
+    let maxRight = window.innerWidth;
+    let maxBottom = window.innerHeight;
+
+    if (drawer) {
+        const dStyle = getComputedStyle(drawer);
+        if (dStyle.transform && dStyle.transform !== 'none') {
+            const dRect = drawer.getBoundingClientRect();
+            offsetTop = dRect.top;
+            offsetLeft = dRect.left;
+            maxRight = dRect.right;
+            maxBottom = dRect.bottom;
+        }
+    }
+
+    const btnRect = anchor.getBoundingClientRect();
+
+    // Temporarily display to measure exact width/height
+    targetMenu.style.visibility = 'hidden';
+    targetMenu.style.display = 'block';
+    const menuRect = targetMenu.getBoundingClientRect();
+
+    let top = btnRect.bottom + 4;
+    if (top + menuRect.height > maxBottom - 8) {
+        top = btnRect.top - menuRect.height - 4; // Flip upward if near bottom
+    }
+    top = Math.max(offsetTop + 8, top);
+
+    let left = btnRect.right - menuRect.width;
+    left = Math.max(offsetLeft + 8, Math.min(left, maxRight - menuRect.width - 8));
+
+    targetMenu.style.top = `${top - offsetTop}px`;
+    targetMenu.style.left = `${left - offsetLeft}px`;
+    targetMenu.style.right = 'auto';
+    targetMenu.style.visibility = 'visible';
 };
 
 window.openVideo = (path) => {

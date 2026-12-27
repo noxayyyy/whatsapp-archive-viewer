@@ -1292,3 +1292,70 @@ body {
 		opacity: 0.9;
 	}
 }
+
+/* --- RETRACTABLE DESKTOP PANELS --- */
+.panel-toggle-btn {
+	background: none;
+	border: none;
+	color: var(--text-secondary);
+	padding: 6px;
+	border-radius: 6px;
+	cursor: pointer;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	transition: background 0.15s, color 0.15s;
+	flex-shrink: 0;
+}
+
+.panel-toggle-btn:hover {
+	background: var(--hover-bg);
+	color: var(--text-highlight);
+}
+
+@media (min-width: 769px) {
+
+	.sidebar,
+	.media-drawer {
+		transition: width 0.22s ease, min-width 0.22s ease, opacity 0.18s ease;
+	}
+
+	.app-container.sidebar-collapsed .sidebar {
+		width: 0;
+		min-width: 0;
+		opacity: 0;
+		border-right: none;
+		overflow: hidden;
+		pointer-events: none;
+	}
+
+	.app-container.drawer-collapsed .media-drawer {
+		width: 0;
+		min-width: 0;
+		opacity: 0;
+		border-left: none;
+		overflow: hidden;
+		pointer-events: none;
+	}
+
+	.drawer-close-btn {
+		display: flex;
+		align-items: center;
+		justify-content: center;
+	}
+
+	.drawer-close-btn:hover {
+		color: var(--text-highlight);
+	}
+
+	.app-container:not(.sidebar-collapsed) .sidebar-toggle,
+	.app-container:not(.drawer-collapsed) .drawer-toggle {
+		color: var(--accent-color);
+	}
+}
+
+@media (max-width: 768px) {
+	.sidebar-toggle {
+		display: none;
+	}
+}
