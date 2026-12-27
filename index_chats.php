@@ -1,5 +1,16 @@
 <?php
-// CLI-only indexer for WhatsApp exports -> chronicle.sqlite
+// Unified CLI-only indexer for WhatsApp exports:
+//   1. Parses new/modified _chat.txt files into chronicle.sqlite (+ FTS5)
+//   2. Generates missing video poster thumbnails via ffmpeg -> thumbs/<sha1>.jpg
+//   3. Probes missing audio durations via ffprobe -> messages.duration_sec
+//
+// Flags:
+//   --force        Force rebuild of chats, thumbnails, and audio durations
+//   --force-chats  Force re-parse of all chats (keeps existing thumbs & durations)
+//   --prune        Remove orphaned thumbnails in thumbs/ not referenced in DB
+//   --skip-thumbs  Skip ffmpeg video thumbnail generation
+//   --skip-audio   Skip ffprobe audio duration probing
+
 if (PHP_SAPI !== 'cli') {
     http_response_code(403);
     exit("Run this script from the command line: php index_chats.php\n");
@@ -7,9 +18,17 @@ if (PHP_SAPI !== 'cli') {
 
 date_default_timezone_set('UTC');
 
-$baseDir = __DIR__;
-$dbPath  = $baseDir . '/chronicle.sqlite';
-$force   = in_array('--force', $argv, true);
+$baseDir  = __DIR__;
+$dbPath   = $baseDir . '/chronicle.sqlite';
+$thumbDir = $baseDir . '/thumbs';
+
+$force       = in_array('--force', $argv, true);
+$forceChats  = $force || in_array('--force-chats', $argv, true);
+$forceThumbs = $force;
+$forceAudio  = $force;
+$skipThumbs  = in_array('--skip-thumbs', $argv, true);
+$skipAudio   = in_array('--skip-audio', $argv, true);
+$pruneThumbs = in_array('--prune', $argv, true);
 
 const DATE_REGEX = '/^(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*(\d{1,2}:\d{1,2}(?::\d{1,2})?(?:\s*[aApP][mM])?)\s*-\s*(.*?):\s*(.*)$/u';
 const ATTACHMENT_REGEX = '/<attached:\s*([^>]+)>|([^\n\r\t]+?)\s*\(file attached\)/iu';
@@ -18,11 +37,12 @@ const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp'];
 const VIDEO_EXTS = ['mp4', 'mov', 'avi', 'mkv'];
 const AUDIO_EXTS = ['opus', 'ogg', 'm4a', 'mp3', 'aac', 'wav', 'weba'];
 
-// Ensure PHP has PDO SQLite enabled
 if (!extension_loaded('pdo_sqlite')) {
     fwrite(STDERR, "Error: PHP extension 'pdo_sqlite' is not enabled.\n");
     exit(1);
 }
+
+$startAll = microtime(true);
 
 $pdo = new PDO('sqlite:' . $dbPath, null, null, [
     PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
@@ -41,7 +61,6 @@ try {
     if ((int)$opt === 1) {
         $ftsEnabled = true;
     } else {
-        // Fallback probe in case compile option isn't reported
         $pdo->exec('CREATE VIRTUAL TABLE IF NOT EXISTS _fts_probe USING fts5(x); DROP TABLE _fts_probe;');
         $ftsEnabled = true;
     }
@@ -80,7 +99,8 @@ $pdo->exec("
         is_media INTEGER NOT NULL DEFAULT 0,
         media_type TEXT,
         filename TEXT,
-        is_missing INTEGER NOT NULL DEFAULT 0
+        is_missing INTEGER NOT NULL DEFAULT 0,
+        duration_sec REAL
     );
 
     CREATE INDEX IF NOT EXISTS idx_messages_chat_order
@@ -93,7 +113,7 @@ $pdo->exec("
         ON messages(chat_id, is_media, is_missing, media_type, timestamp, seq, id);
 ");
 
-// Ensure duration_sec column exists on older DBs
+// Safe migration for older DBs missing duration_sec
 $hasDurCol = false;
 foreach ($pdo->query('PRAGMA table_info(messages)')->fetchAll() as $col) {
     if ($col['name'] === 'duration_sec') {
@@ -103,6 +123,7 @@ foreach ($pdo->query('PRAGMA table_info(messages)')->fetchAll() as $col) {
 }
 if (!$hasDurCol) {
     $pdo->exec('ALTER TABLE messages ADD COLUMN duration_sec REAL;');
+    echo "Added column messages.duration_sec\n";
 }
 
 if ($ftsEnabled) {
@@ -128,16 +149,18 @@ if ($ftsEnabled) {
 $metaStmt = $pdo->prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)');
 $metaStmt->execute(['fts_enabled', $ftsEnabled ? '1' : '0']);
 
-// Load existing chat fingerprints
+// ============================================================
+// STAGE 1: INDEX CHATS
+// ============================================================
+echo "=== Stage 1: Indexing chats ===\n";
+
 $existing = [];
 foreach ($pdo->query('SELECT id, chat_mtime, chat_size, files_hash FROM chats') as $row) {
     $existing[$row['id']] = $row;
 }
 
-// Discover folders with _chat.txt
 $foundFolders = [];
-$items = scandir($baseDir);
-foreach ($items as $folder) {
+foreach (scandir($baseDir) as $folder) {
     if ($folder === '.' || $folder === '..' || $folder[0] === '.') {
         continue;
     }
@@ -149,10 +172,9 @@ foreach ($items as $folder) {
         $foundFolders[] = $folder;
     }
 }
-
 $foundSet = array_flip($foundFolders);
 
-// Prepare statements
+$loadDurStmt    = $pdo->prepare("SELECT filename, duration_sec FROM messages WHERE chat_id = ? AND media_type = 'audio' AND duration_sec IS NOT NULL");
 $deleteMsgsStmt = $pdo->prepare('DELETE FROM messages WHERE chat_id = ?');
 $deleteChatStmt = $pdo->prepare('DELETE FROM chats WHERE id = ?');
 $upsertChatStmt = $pdo->prepare("
@@ -160,11 +182,10 @@ $upsertChatStmt = $pdo->prepare("
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ");
 $insertMsgStmt = $pdo->prepare("
-    INSERT INTO messages (chat_id, seq, timestamp, date_str, time_str, sender, text, clean_text, is_media, media_type, filename, is_missing)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO messages (chat_id, seq, timestamp, date_str, time_str, sender, text, clean_text, is_media, media_type, filename, is_missing, duration_sec)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ");
 
-// Remove deleted folders from DB
 $removedCount = 0;
 foreach ($existing as $chatId => $_) {
     if (!isset($foundSet[$chatId])) {
@@ -177,10 +198,8 @@ foreach ($existing as $chatId => $_) {
     }
 }
 
-// Index new or modified folders
 $indexedCount = 0;
-$skippedCount = 0;
-$startAll = microtime(true);
+$skippedChats = 0;
 
 foreach ($foundFolders as $folder) {
     $fullFolder = $baseDir . '/' . $folder;
@@ -190,9 +209,8 @@ foreach ($foundFolders as $folder) {
     $mtime = filemtime($chatFile);
     $size  = filesize($chatFile);
 
-    $rawFiles = scandir($fullFolder);
     $cleanFiles = [];
-    foreach ($rawFiles as $f) {
+    foreach (scandir($fullFolder) as $f) {
         if ($f !== '.' && $f !== '..') {
             $cleanFiles[] = $f;
         }
@@ -201,13 +219,13 @@ foreach ($foundFolders as $folder) {
     $filesHash = sha1(implode("\0", $cleanFiles));
 
     if (
-        !$force &&
+        !$forceChats &&
         isset($existing[$folder]) &&
         (int)$existing[$folder]['chat_mtime'] === $mtime &&
         (int)$existing[$folder]['chat_size'] === $size &&
         $existing[$folder]['files_hash'] === $filesHash
     ) {
-        $skippedCount++;
+        $skippedChats++;
         continue;
     }
 
@@ -228,36 +246,46 @@ foreach ($foundFolders as $folder) {
         continue;
     }
 
+    // Preserve previously probed audio durations unless --force was passed
+    $savedDurations = [];
+    if (!$forceAudio) {
+        $loadDurStmt->execute([$folder]);
+        foreach ($loadDurStmt->fetchAll() as $dr) {
+            if ($dr['filename'] !== null) {
+                $savedDurations[$dr['filename']] = (float)$dr['duration_sec'];
+            }
+        }
+    }
+
     $pdo->beginTransaction();
     try {
-        // Clear old rows first so FTS5 stays in sync
         $deleteMsgsStmt->execute([$folder]);
 
         $currentMsg = null;
-        $seq = 0;
-        $lastTs = 0;
-        $lastMsg = '';
-        $lastDate = '';
+        $seq        = 0;
+        $lastTs     = 0;
+        $lastMsg    = '';
+        $lastDate   = '';
 
         $flushMsg = function (&$msg) use (
             $folder, &$seq, &$lastTs, &$lastMsg, &$lastDate,
-            $exactMap, $lowerMap, $insertMsgStmt
+            $exactMap, $lowerMap, $savedDurations, $insertMsgStmt
         ) {
             if ($msg === null) return;
 
-            $ts = parseDateString($msg['date'], $msg['time']);
-            $text = $msg['text'];
-            $cleanText = '';
-            $isMedia = 0;
-            $mediaType = null;
-            $filename = null;
-            $isMissing = 0;
+            $ts          = parseDateString($msg['date'], $msg['time']);
+            $text        = $msg['text'];
+            $cleanText   = '';
+            $isMedia     = 0;
+            $mediaType   = null;
+            $filename    = null;
+            $isMissing   = 0;
+            $durationSec = null;
 
             if (preg_match(ATTACHMENT_REGEX, $text, $am)) {
                 $isMedia = 1;
                 $rawName = ($am[1] !== '' ? $am[1] : ($am[2] ?? ''));
-                $rawName = stripInvisible($rawName);
-                $filename = $rawName;
+                $filename = stripInvisible($rawName);
                 $cleanText = trim(str_replace($am[0], '', $text));
 
                 if (isset($exactMap[$filename])) {
@@ -280,6 +308,9 @@ foreach ($foundFolders as $folder) {
                         $mediaType = 'video';
                     } elseif (in_array($ext, AUDIO_EXTS, true)) {
                         $mediaType = 'audio';
+                        if (isset($savedDurations[$filename])) {
+                            $durationSec = $savedDurations[$filename];
+                        }
                     } else {
                         $mediaType = 'doc';
                     }
@@ -299,10 +330,11 @@ foreach ($foundFolders as $folder) {
                 $mediaType,
                 $filename,
                 $isMissing,
+                $durationSec,
             ]);
 
-            $lastTs = $ts;
-            $lastMsg = $text;
+            $lastTs   = $ts;
+            $lastMsg  = $text;
             $lastDate = $msg['date'];
             $seq++;
             $msg = null;
@@ -343,21 +375,233 @@ foreach ($foundFolders as $folder) {
         echo "{$seq} messages ({$dt}s)\n";
         $indexedCount++;
     } catch (Throwable $e) {
-        $pdo->rollBack();
+        if ($pdo->inTransaction()) $pdo->rollBack();
         if (is_resource($fh)) fclose($fh);
         fwrite(STDERR, "FAILED ({$e->getMessage()})\n");
     }
 }
 
-$totalTime = number_format(microtime(true) - $startAll, 2);
 echo sprintf(
-    "\nDone in %ss — Indexed: %d, Skipped (unchanged): %d, Removed: %d, FTS5: %s\n",
-    $totalTime,
+    "Chats summary — Indexed: %d, Skipped: %d, Removed: %d, FTS5: %s\n\n",
     $indexedCount,
-    $skippedCount,
+    $skippedChats,
     $removedCount,
     $ftsEnabled ? 'ON' : 'OFF (LIKE fallback)'
 );
+
+// ============================================================
+// STAGE 2: VIDEO THUMBNAILS (ffmpeg)
+// ============================================================
+$thumbGen    = 0;
+$thumbSkip   = 0;
+$thumbFail   = 0;
+$thumbPruned = 0;
+
+if ($skipThumbs) {
+    echo "=== Stage 2: Video thumbnails (skipped via --skip-thumbs) ===\n\n";
+} else {
+    echo "=== Stage 2: Video thumbnails ===\n";
+    $ffmpeg = findBinary('ffmpeg');
+    if ($ffmpeg === null) {
+        fwrite(STDERR, "Warning: ffmpeg not found in PATH — skipping video thumbnails.\n\n");
+    } elseif (!is_dir($thumbDir) && !mkdir($thumbDir, 0755, true) && !is_dir($thumbDir)) {
+        fwrite(STDERR, "Warning: Could not create {$thumbDir} — skipping video thumbnails.\n\n");
+    } else {
+        $videos = $pdo->query("
+            SELECT DISTINCT chat_id, filename
+            FROM messages
+            WHERE is_media = 1
+              AND is_missing = 0
+              AND media_type = 'video'
+              AND filename IS NOT NULL
+        ")->fetchAll();
+
+        $validSet = [];
+        foreach ($videos as $v) {
+            $folder    = $v['chat_id'];
+            $filename  = $v['filename'];
+            $srcPath   = $baseDir . '/' . $folder . '/' . $filename;
+            $thumbName = sha1($folder . "\0" . $filename) . '.jpg';
+            $dstPath   = $thumbDir . '/' . $thumbName;
+            $validSet[$thumbName] = true;
+
+            if (!$forceThumbs && is_file($dstPath) && filesize($dstPath) > 0) {
+                $thumbSkip++;
+                continue;
+            }
+
+            if (!is_file($srcPath)) {
+                $thumbFail++;
+                continue;
+            }
+
+            $ok = extractFrame($ffmpeg, $srcPath, $dstPath, '0.1');
+            if (!$ok) {
+                // Fallback for very short (<0.1s) clips
+                $ok = extractFrame($ffmpeg, $srcPath, $dstPath, '0');
+            }
+
+            if ($ok) {
+                @chmod($dstPath, 0644);
+                $thumbGen++;
+                echo "Thumb OK: {$folder}/{$filename}\n";
+            } else {
+                if (is_file($dstPath)) @unlink($dstPath);
+                $thumbFail++;
+                fwrite(STDERR, "Thumb FAIL: {$folder}/{$filename}\n");
+            }
+        }
+
+        if ($pruneThumbs || $removedCount > 0) {
+            foreach (scandir($thumbDir) as $f) {
+                if ($f === '.' || $f === '..' || !str_ends_with($f, '.jpg')) continue;
+                if (!isset($validSet[$f])) {
+                    @unlink($thumbDir . '/' . $f);
+                    $thumbPruned++;
+                }
+            }
+        }
+
+        echo sprintf(
+            "Thumbs summary — Generated: %d, Skipped: %d, Failed: %d, Pruned: %d\n\n",
+            $thumbGen,
+            $thumbSkip,
+            $thumbFail,
+            $thumbPruned
+        );
+    }
+}
+
+// ============================================================
+// STAGE 3: AUDIO DURATIONS (ffprobe)
+// ============================================================
+$audioUpdated = 0;
+$audioFailed  = 0;
+
+if ($skipAudio) {
+    echo "=== Stage 3: Audio durations (skipped via --skip-audio) ===\n\n";
+} else {
+    echo "=== Stage 3: Audio durations ===\n";
+    $ffprobe = findBinary('ffprobe');
+    if ($ffprobe === null) {
+        fwrite(STDERR, "Warning: ffprobe not found in PATH — skipping audio durations.\n\n");
+    } else {
+        $audioSql = $forceAudio
+            ? "SELECT DISTINCT chat_id, filename FROM messages
+               WHERE is_media = 1 AND is_missing = 0 AND media_type = 'audio' AND filename IS NOT NULL"
+            : "SELECT DISTINCT chat_id, filename FROM messages
+               WHERE is_media = 1 AND is_missing = 0 AND media_type = 'audio' AND filename IS NOT NULL
+                 AND duration_sec IS NULL";
+
+        $audioFiles = $pdo->query($audioSql)->fetchAll();
+
+        if (empty($audioFiles)) {
+            echo "Audio summary — All durations already indexed.\n\n";
+        } else {
+            $updateDurStmt = $pdo->prepare("
+                UPDATE messages
+                SET duration_sec = ?
+                WHERE chat_id = ? AND filename = ? AND media_type = 'audio'
+            ");
+
+            $pdo->beginTransaction();
+            try {
+                foreach ($audioFiles as $a) {
+                    $folder   = $a['chat_id'];
+                    $filename = $a['filename'];
+                    $srcPath  = $baseDir . '/' . $folder . '/' . $filename;
+
+                    if (!is_file($srcPath)) {
+                        $audioFailed++;
+                        continue;
+                    }
+
+                    $dur = probeDuration($ffprobe, $srcPath);
+                    if ($dur !== null) {
+                        $updateDurStmt->execute([$dur, $folder, $filename]);
+                        $audioUpdated++;
+                    } else {
+                        $audioFailed++;
+                        fwrite(STDERR, "Duration FAIL: {$folder}/{$filename}\n");
+                    }
+                }
+                $pdo->commit();
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                fwrite(STDERR, "Duration stage error: {$e->getMessage()}\n");
+            }
+
+            echo sprintf(
+                "Audio summary — Updated: %d, Failed: %d\n\n",
+                $audioUpdated,
+                $audioFailed
+            );
+        }
+    }
+}
+
+$totalTime = number_format(microtime(true) - $startAll, 2);
+echo "All done in {$totalTime}s.\n";
+
+// ============================================================
+// HELPERS
+// ============================================================
+function findBinary(string $name): ?string {
+    $out = [];
+    $code = 0;
+    exec('command -v ' . escapeshellarg($name) . ' 2>/dev/null', $out, $code);
+    if ($code === 0 && !empty($out)) {
+        return trim($out[0]);
+    }
+    return null;
+}
+
+function extractFrame(string $ffmpeg, string $srcPath, string $dstPath, string $seek): bool {
+    $cmd = sprintf(
+        '%s -loglevel error -y -ss %s -i %s -frames:v 1 -vf %s -q:v 6 %s 2>&1',
+        escapeshellarg($ffmpeg),
+        escapeshellarg($seek),
+        escapeshellarg($srcPath),
+        escapeshellarg("scale='min(320,iw)':-2"),
+        escapeshellarg($dstPath)
+    );
+    $out = [];
+    $code = 0;
+    exec($cmd, $out, $code);
+    return $code === 0 && is_file($dstPath) && filesize($dstPath) > 0;
+}
+
+function probeDuration(string $ffprobe, string $srcPath): ?float {
+    // 1. Try container format duration (fastest)
+    $cmd = sprintf(
+        '%s -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 %s 2>/dev/null',
+        escapeshellarg($ffprobe),
+        escapeshellarg($srcPath)
+    );
+    $out = [];
+    $code = 0;
+    exec($cmd, $out, $code);
+    if ($code === 0 && isset($out[0]) && is_numeric(trim($out[0]))) {
+        $val = (float)trim($out[0]);
+        if ($val > 0) return $val;
+    }
+
+    // 2. Fallback to first audio stream duration
+    $cmd2 = sprintf(
+        '%s -v error -select_streams a:0 -show_entries stream=duration -of default=noprint_wrappers=1:nokey=1 %s 2>/dev/null',
+        escapeshellarg($ffprobe),
+        escapeshellarg($srcPath)
+    );
+    $out2 = [];
+    $code2 = 0;
+    exec($cmd2, $out2, $code2);
+    if ($code2 === 0 && isset($out2[0]) && is_numeric(trim($out2[0]))) {
+        $val = (float)trim($out2[0]);
+        if ($val > 0) return $val;
+    }
+
+    return null;
+}
 
 function ltrimInvisible(string $str): string {
     return preg_replace('/^[\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}\x{FEFF}\s]+/u', '', $str) ?? $str;
