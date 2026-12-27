@@ -11,6 +11,7 @@ const MAX_DOM_MSGS = 200;
 const MAX_CHAT_CACHE = 20;
 const MAX_MEDIA_CACHE = 40;
 const VOICE_SPEEDS = [1, 1.5, 2];
+const JUMP_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>`;
 
 let currentChatID = null;
 let currentFolders = [];
@@ -265,18 +266,25 @@ function setupVoiceAudioEvents() {
     });
 }
 
-function buildVoicePlayerHTML(voiceKey, path, filename, showFilename = false) {
+function buildVoicePlayerHTML(voiceKey, path, filename, showFilename = false, msgId = null) {
     const safeKey = escapeHTML(voiceKey);
     const safePath = escapeHTML(path);
     const safeName = escapeHTML(filename || 'Voice message');
     const isActive = voiceState.key === voiceKey;
     const playIcon = (isActive && !voiceAudio.paused) ? '❚❚' : '▶';
 
+    const headerHtml = showFilename
+        ? `<div class="voice-drawer-top">
+               <div class="voice-filename" title="${safeName}">${safeName}</div>
+               ${msgId ? `<button type="button" class="jump-msg-btn compact" data-jump-id="${msgId}" title="Go to message" aria-label="Go to message">${JUMP_ICON_SVG}</button>` : ''}
+           </div>`
+        : '';
+
     return `
         <div class="voice-player ${showFilename ? 'voice-player-drawer' : ''}"
              data-voice-key="${safeKey}"
              data-voice-src="${safePath}">
-            ${showFilename ? `<div class="voice-filename" title="${safeName}">${safeName}</div>` : ''}
+            ${headerHtml}
             <div class="voice-player-main">
                 <button type="button" class="voice-play-btn" data-voice-action="toggle" aria-label="Play or pause">${playIcon}</button>
                 <div class="voice-seek-wrap">
@@ -301,6 +309,7 @@ function renderLightboxSlide() {
     const imgEl = document.getElementById('lightboxImg');
     const titleEl = document.getElementById('lightboxTitle');
     const counterEl = document.getElementById('lightboxCounter');
+    const jumpEl = document.getElementById('lightboxJump');
     const openEl = document.getElementById('lightboxOpen');
     const downloadEl = document.getElementById('lightboxDownload');
     const prevBtn = document.getElementById('lightboxPrev');
@@ -316,6 +325,7 @@ function renderLightboxSlide() {
     imgEl.alt = displayName;
     if (titleEl) titleEl.textContent = displayName;
     if (counterEl) counterEl.textContent = total > 1 ? `${lightboxState.index + 1} / ${total}` : '';
+    if (jumpEl) jumpEl.classList.toggle('hidden', !(item.showJump && item.msgId));
     if (openEl) openEl.href = item.src;
     if (downloadEl) {
         downloadEl.href = item.src;
@@ -348,6 +358,16 @@ function closeLightbox() {
     lightboxState.index = 0;
 }
 
+function jumpFromDrawer(msgId) {
+    if (!msgId) return;
+    closeLightbox();
+    if (window.innerWidth <= 768) {
+        const drawer = document.getElementById('mediaDrawer');
+        if (drawer) drawer.classList.remove('active');
+    }
+    window.jumpToMessage(msgId);
+}
+
 function stepLightbox(delta) {
     const len = lightboxState.items.length;
     if (len <= 1) return;
@@ -360,6 +380,13 @@ function setupLightbox() {
     if (!modal) return;
 
     document.getElementById('lightboxClose')?.addEventListener('click', closeLightbox);
+	document.getElementById('lightboxJump')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const item = lightboxState.items[lightboxState.index];
+        if (item && item.msgId) {
+            jumpFromDrawer(item.msgId);
+        }
+    });
     document.getElementById('lightboxPrev')?.addEventListener('click', (e) => {
         e.stopPropagation();
         stepLightbox(-1);
@@ -523,13 +550,14 @@ function setupEventDelegation() {
                 const allImgs = Array.from(msgContainer.querySelectorAll('.media-container img'));
                 const items = allImgs.map(el => ({
                     src: el.src,
-                    filename: el.dataset.filename || ''
+                    filename: el.dataset.filename || '',
+                    msgId: el.dataset.msgId ? Number(el.dataset.msgId) : null,
+                    showJump: Boolean(el.closest('.search-result-item'))
                 }));
                 openLightbox(items, Math.max(0, allImgs.indexOf(img)));
                 return;
             }
 
-            // Don't jump to message when interacting with links/video/voice controls inside search results
             if (e.target.closest('.voice-player, video, a.wa-link, a.doc-card')) {
                 return;
             }
@@ -546,16 +574,27 @@ function setupEventDelegation() {
         handleVoiceDelegatedEvents(drawerContent);
 
         drawerContent.addEventListener('click', (e) => {
+            const jumpBtn = e.target.closest('[data-jump-id]');
+            if (jumpBtn) {
+                e.preventDefault();
+                e.stopPropagation();
+                jumpFromDrawer(Number(jumpBtn.dataset.jumpId));
+                return;
+            }
+
             const menuItem = e.target.closest('.ctx-menu-item');
             if (menuItem) {
                 e.stopPropagation();
                 const action = menuItem.dataset.action;
                 const path = menuItem.dataset.path;
                 const filename = menuItem.dataset.filename || '';
+                const msgId = Number(menuItem.dataset.msgId || 0);
                 const menu = menuItem.closest('.ctx-menu');
                 if (menu) menu.style.display = 'none';
 
-                if (action === 'open' && path) {
+                if (action === 'jump' && msgId) {
+                    jumpFromDrawer(msgId);
+                } else if (action === 'open' && path) {
                     window.openVideo(path);
                 } else if (action === 'download' && path) {
                     window.downloadFile(path, filename);
@@ -586,7 +625,9 @@ function setupEventDelegation() {
                 const allImgs = Array.from(drawerContent.querySelectorAll('.grid-item img'));
                 const items = allImgs.map(el => ({
                     src: el.src,
-                    filename: el.dataset.filename || ''
+                    filename: el.dataset.filename || '',
+                    msgId: el.dataset.msgId ? Number(el.dataset.msgId) : null,
+                    showJump: true
                 }));
                 openLightbox(items, Math.max(0, allImgs.indexOf(img)));
             }
@@ -1186,8 +1227,9 @@ function buildMediaItemsHTML(items, tab) {
         if (tab === 'images') {
             html += `<div class="grid-item">
                         <div class="grid-content">
-                            <img src="${safePath}" loading="lazy" data-filename="${safeFilename}">
+                            <img src="${safePath}" loading="lazy" data-filename="${safeFilename}" data-msg-id="${item.id}">
                         </div>
+                        <button type="button" class="item-jump-btn" data-jump-id="${item.id}" title="Go to message" aria-label="Go to message">${JUMP_ICON_SVG}</button>
                      </div>`;
         } else if (tab === 'videos') {
             html += `<div class="grid-item video-item" id="vid-${safeId}" data-vid-id="${safeId}">
@@ -1197,17 +1239,21 @@ function buildMediaItemsHTML(items, tab) {
                         </div>
                         <button class="item-menu-btn video-menu-btn">⋮</button>
                         <div class="ctx-menu" id="menu-${safeId}" style="display:none;">
+                            <button class="ctx-menu-item" data-action="jump" data-msg-id="${item.id}">Go to message</button>
                             <button class="ctx-menu-item" data-action="open" data-path="${safePath}">Full Screen</button>
                             <button class="ctx-menu-item" data-action="download" data-path="${safePath}" data-filename="${safeFilename}">Download</button>
                         </div>
                      </div>`;
         } else if (tab === 'audio') {
-            html += buildVoicePlayerHTML(`drawer-${item.id}`, item.path, item.filename, true);
+            html += buildVoicePlayerHTML(`drawer-${item.id}`, item.path, item.filename, true, item.id);
         } else {
-            html += `<a href="${safePath}" target="_blank" class="doc-card">
-                        <div class="doc-icon">${escapeHTML(item.ext)}</div>
-                        <span>${safeFilename}</span>
-                     </a>`;
+            html += `<div class="doc-card-row">
+                        <a href="${safePath}" target="_blank" class="doc-card">
+                            <div class="doc-icon">${escapeHTML(item.ext)}</div>
+                            <span>${safeFilename}</span>
+                        </a>
+                        <button type="button" class="jump-msg-btn" data-jump-id="${item.id}" title="Go to message" aria-label="Go to message">${JUMP_ICON_SVG}</button>
+                     </div>`;
         }
     });
     return html;
@@ -1594,10 +1640,10 @@ function formatMessageContent(msg, highlightQuery = '') {
     const fullPath = `${encodeURIComponent(msg.folder)}/${encodeURIComponent(msg.filename)}`;
     const safeFilename = escapeHTML(msg.filename);
 
-    if (msg.mediaType === 'image') {
+	if (msg.mediaType === 'image') {
         return `
             <div class="media-container">
-                <img src="${fullPath}" loading="lazy" data-filename="${safeFilename}">
+                <img src="${fullPath}" loading="lazy" data-filename="${safeFilename}" data-msg-id="${msg.id}">
             </div>
             ${captionHtml}
         `;

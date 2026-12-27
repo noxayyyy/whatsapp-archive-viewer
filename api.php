@@ -456,7 +456,7 @@ function handleMedia(PDO $pdo): void {
               AND is_media = 1
               AND is_missing = 0
               AND media_type = ?
-            ORDER BY timestamp ASC, seq ASC, id ASC
+            ORDER BY timestamp DESC, seq DESC, id DESC
             LIMIT ? OFFSET ?";
     $stmt = $pdo->prepare($sql);
     $stmt->execute(array_merge($folders, [$mediaType, $fetch, $offset]));
