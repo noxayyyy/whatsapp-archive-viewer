@@ -38,7 +38,7 @@ const DATE_REGEX = '/^(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*(\d{1,2}:\d{1,2}(?::\d{1,2}
 const ATTACHMENT_REGEX = '/<attached:\s*([^>]+)>|([^\n\r\t]+?)\s*\(file attached\)/iu';
 
 const IMAGE_EXTS       = ['jpg', 'jpeg', 'png', 'gif', 'webp'];
-const THUMB_IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'webp']; // Skip .gif to preserve animation
+const THUMB_IMAGE_EXTS = ['jpg', 'jpeg', 'png']; // Skip .gif to preserve animation
 const VIDEO_EXTS       = ['mp4', 'mov', 'avi', 'mkv'];
 const AUDIO_EXTS       = ['opus', 'ogg', 'm4a', 'mp3', 'aac', 'wav', 'weba'];
 
