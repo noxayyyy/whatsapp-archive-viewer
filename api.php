@@ -85,6 +85,15 @@ function getVideoThumbPath(string $folder, string $filename): ?string {
     return null;
 }
 
+function getDocFileSize(string $folder, string $filename): ?int {
+    $path = __DIR__ . '/' . $folder . '/' . $filename;
+    if (!is_file($path)) {
+        return null;
+    }
+    $size = @filesize($path);
+    return $size === false ? null : (int)$size;
+}
+
 function formatMessageRow(array $row): array {
     return [
         'id'           => (int)$row['id'],
@@ -106,6 +115,9 @@ function formatMessageRow(array $row): array {
             : null,
         'duration'     => (isset($row['duration_sec']) && $row['duration_sec'] !== null && (float)$row['duration_sec'] > 0)
             ? (float)$row['duration_sec']
+            : null,
+        'fileSize'     => ($row['media_type'] === 'doc' && !$row['is_missing'] && !empty($row['filename']))
+            ? getDocFileSize($row['chat_id'], $row['filename'])
             : null,
     ];
 }
@@ -496,6 +508,7 @@ function handleMedia(PDO $pdo): void {
             'duration' => ($r['duration_sec'] !== null && (float)$r['duration_sec'] > 0)
                 ? (float)$r['duration_sec']
                 : null,
+            'fileSize' => ($mediaType === 'doc') ? getDocFileSize($folder, $filename) : null,
         ];
     }, $rows);
 

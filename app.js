@@ -154,6 +154,17 @@ function formatDateDDMMYYYY(dateStr) {
     return `${dd}/${mm}/${yyyy}`;
 }
 
+function formatFileSize(bytes) {
+    if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return '';
+    if (bytes < 1024) return `${bytes} B`;
+    const kb = bytes / 1024;
+    if (kb < 1024) return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+    const mb = kb / 1024;
+    if (mb < 1024) return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
+    const gb = mb / 1024;
+    return `${gb.toFixed(2)} GB`;
+}
+
 function safeDecodeFilename(str) {
     try {
         return decodeURIComponent(str);
@@ -1341,12 +1352,26 @@ function buildMediaItemsHTML(items, tab) {
                 msgId: item.id
             }, item.duration);
         } else {
-            html += `<div class="doc-card-row">
+            const sender = item.sender || 'Unknown';
+            const isMe = sender.includes(MY_NAME);
+            const senderColor = isMe ? 'var(--accent-color)' : stringToColor(sender);
+            const dateFormatted = formatDateDDMMYYYY(item.date || '');
+            const sizeText = formatFileSize(item.fileSize);
+            html += `<div class="doc-drawer-card">
+                        <div class="voice-drawer-top">
+                            <span class="voice-sender" style="color:${senderColor}">${escapeHTML(sender)}</span>
+                            <div class="voice-drawer-right">
+                                <span class="voice-date">${escapeHTML(dateFormatted)}</span>
+                                <button type="button" class="jump-msg-btn compact" data-jump-id="${item.id}" title="Go to message" aria-label="Go to message">${JUMP_ICON_SVG}</button>
+                            </div>
+                        </div>
                         <a href="${safePath}" target="_blank" class="doc-card">
                             <div class="doc-icon">${escapeHTML(item.ext)}</div>
-                            <span>${safeFilename}</span>
+                            <div class="doc-meta">
+                                <div class="doc-name" title="${safeFilename}">${safeFilename}</div>
+                                ${sizeText ? `<div class="doc-size">${sizeText}</div>` : ''}
+                            </div>
                         </a>
-                        <button type="button" class="jump-msg-btn" data-jump-id="${item.id}" title="Go to message" aria-label="Go to message">${JUMP_ICON_SVG}</button>
                      </div>`;
         }
     });
@@ -1788,11 +1813,15 @@ function formatMessageContent(msg, highlightQuery = '') {
         `;
     }
 
+    const sizeText = formatFileSize(msg.fileSize);
     return `
         ${captionHtml}
         <a href="${fullPath}" target="_blank" class="doc-card">
             <div class="doc-icon">${escapeHTML((msg.filename || '').split('.').pop())}</div>
-            <div style="overflow:hidden; text-overflow:ellipsis;">${safeFilename}</div>
+            <div class="doc-meta">
+                <div class="doc-name" title="${safeFilename}">${safeFilename}</div>
+                ${sizeText ? `<div class="doc-size">${sizeText}</div>` : ''}
+            </div>
         </a>
     `;
 }

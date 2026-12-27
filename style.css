@@ -1391,3 +1391,52 @@ body {
 	font-family: var(--font-mono);
 	white-space: nowrap;
 }
+
+/* --- DOC FILE SIZES & DRAWER HEADER --- */
+.doc-meta {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
+	flex: 1;
+	overflow: hidden;
+}
+
+.doc-name {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.doc-size {
+	font-size: 11px;
+	color: var(--text-secondary);
+	font-family: var(--font-mono);
+}
+
+.doc-drawer-card {
+	background: var(--search-bg);
+	border: 1px solid var(--border-color);
+	border-radius: 8px;
+	padding: 8px 10px;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	transition: background 0.15s;
+}
+
+.doc-drawer-card:hover {
+	background: #2a3942;
+}
+
+.doc-drawer-card .doc-card {
+	padding: 2px 0 0 0;
+	background: transparent;
+	border: none;
+	border-radius: 0;
+}
+
+.doc-drawer-card .doc-card:hover {
+	background: transparent;
+	border-color: transparent;
+}
