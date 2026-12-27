@@ -1,4 +1,4 @@
-import { SCAN_TOKEN, MY_NAME } from './config.js';
+import { SCAN_TOKEN, MY_NAME } from './config.php';
 
 const MSG_CHUNK_SIZE = 50;
 const MEDIA_CHUNK_SIZE = 30;
