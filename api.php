@@ -445,6 +445,7 @@ function handleMedia(PDO $pdo): void {
     $mediaType = 'doc';
     if ($tab === 'images') $mediaType = 'image';
     elseif ($tab === 'videos') $mediaType = 'video';
+    elseif ($tab === 'audio') $mediaType = 'audio';
 
     $in = placeholders(count($folders));
     $fetch = $limit + 1;

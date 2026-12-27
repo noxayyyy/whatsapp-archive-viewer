@@ -16,6 +16,8 @@ const ATTACHMENT_REGEX = '/<attached:\s*([^>]+)>|([^\n\r\t]+?)\s*\(file attached
 
 const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp'];
 const VIDEO_EXTS = ['mp4', 'mov', 'avi', 'mkv'];
+const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp'];
+const AUDIO_EXTS = ['opus', 'ogg', 'm4a', 'mp3', 'aac', 'wav', 'weba'];
 
 // Ensure PHP has PDO SQLite enabled
 if (!extension_loaded('pdo_sqlite')) {
@@ -265,6 +267,8 @@ foreach ($foundFolders as $folder) {
                         $mediaType = 'image';
                     } elseif (in_array($ext, VIDEO_EXTS, true)) {
                         $mediaType = 'video';
+                    } elseif (in_array($ext, AUDIO_EXTS, true)) {
+                        $mediaType = 'audio';
                     } else {
                         $mediaType = 'doc';
                     }

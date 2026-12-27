@@ -4,11 +4,13 @@ const MSG_CHUNK_SIZE = 50;
 const MEDIA_CHUNK_SIZES = {
   images: 30,
   videos: 12,
+  audio: 20,
   docs: 30,
 };
 const MAX_DOM_MSGS = 200;
 const MAX_CHAT_CACHE = 20;
 const MAX_MEDIA_CACHE = 40;
+const VOICE_SPEEDS = [1, 1.5, 2];
 
 let currentChatID = null;
 let currentFolders = [];
@@ -32,6 +34,25 @@ let mediaAbortController = null;
 let videoObserver = null;
 let activePreviewTimeout = null;
 let activePreviewVideo = null;
+
+// Single shared Audio instance for all voice messages
+const voiceAudio = new Audio();
+voiceAudio.preload = "none";
+let voiceSpeed = 1;
+let voiceState = {
+  key: null,
+  src: null,
+  el: null,
+  isSeeking: false,
+};
+
+// Lightbox gallery state
+let lightboxState = {
+  items: [],
+  index: 0,
+  touchStartX: 0,
+  touchStartY: 0,
+};
 
 // Scroll rAF guards
 let msgScrollTicking = false;
@@ -95,6 +116,22 @@ function abortController(ctrl) {
   return null;
 }
 
+function formatAudioTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return "--:--";
+  const total = Math.floor(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${secs.toString().padStart(2, "0")}`;
+}
+
+function safeDecodeFilename(str) {
+  try {
+    return decodeURIComponent(str);
+  } catch (_) {
+    return str;
+  }
+}
+
 async function apiFetch(action, params = {}, signal = undefined) {
   const url = new URLSearchParams();
   url.set("action", action);
@@ -119,6 +156,274 @@ async function apiFetch(action, params = {}, signal = undefined) {
     throw new Error(`API error (${res.status}) on ${action}`);
   }
   return res.json();
+}
+
+// --- VOICE MESSAGE CONTROLLER ---
+function resetVoiceUI(el) {
+  if (!el) return;
+  const playBtn = el.querySelector(".voice-play-btn");
+  const seek = el.querySelector(".voice-seek");
+  const timeEl = el.querySelector(".voice-time");
+  if (playBtn) playBtn.textContent = "▶";
+  if (seek) seek.value = "0";
+  if (timeEl) timeEl.textContent = "0:00 / --:--";
+}
+
+function updateVoiceUI(el) {
+  if (!el || !el.isConnected) return;
+  const playBtn = el.querySelector(".voice-play-btn");
+  const seek = el.querySelector(".voice-seek");
+  const timeEl = el.querySelector(".voice-time");
+  const speedBtn = el.querySelector(".voice-speed-btn");
+
+  if (playBtn) playBtn.textContent = voiceAudio.paused ? "▶" : "❚❚";
+  if (speedBtn) speedBtn.textContent = `${voiceSpeed}x`;
+
+  const cur = voiceAudio.currentTime || 0;
+  const dur = voiceAudio.duration;
+  if (timeEl) {
+    timeEl.textContent = `${formatAudioTime(cur)} / ${formatAudioTime(dur)}`;
+  }
+  if (seek && !voiceState.isSeeking) {
+    seek.value =
+      Number.isFinite(dur) && dur > 0
+        ? String(Math.round((cur / dur) * 1000))
+        : "0";
+  }
+}
+
+function resetVoicePlayer() {
+  voiceAudio.pause();
+  voiceAudio.removeAttribute("src");
+  voiceAudio.load();
+  resetVoiceUI(voiceState.el);
+  voiceState.key = null;
+  voiceState.src = null;
+  voiceState.el = null;
+  voiceState.isSeeking = false;
+}
+
+function toggleVoicePlayback(playerEl) {
+  const key = playerEl.dataset.voiceKey;
+  const src = playerEl.dataset.voiceSrc;
+  if (!key || !src) return;
+
+  stopActivePreview();
+
+  if (voiceState.key === key) {
+    voiceState.el = playerEl;
+    if (voiceAudio.paused) {
+      voiceAudio.playbackRate = voiceSpeed;
+      voiceAudio.play().catch((err) => console.warn("Audio play failed:", err));
+    } else {
+      voiceAudio.pause();
+    }
+    updateVoiceUI(playerEl);
+    return;
+  }
+
+  // Switching to a different voice note
+  if (voiceState.el && voiceState.el !== playerEl) {
+    resetVoiceUI(voiceState.el);
+  }
+
+  voiceState.key = key;
+  voiceState.src = src;
+  voiceState.el = playerEl;
+  voiceState.isSeeking = false;
+
+  voiceAudio.src = src;
+  voiceAudio.playbackRate = voiceSpeed;
+  voiceAudio.play().catch((err) => console.warn("Audio play failed:", err));
+  updateVoiceUI(playerEl);
+}
+
+function skipVoice(playerEl, deltaSec) {
+  const key = playerEl.dataset.voiceKey;
+  if (voiceState.key !== key) {
+    toggleVoicePlayback(playerEl);
+    return;
+  }
+  if (!Number.isFinite(voiceAudio.duration) || voiceAudio.duration <= 0) return;
+  const next = Math.max(
+    0,
+    Math.min(voiceAudio.duration, voiceAudio.currentTime + deltaSec),
+  );
+  voiceAudio.currentTime = next;
+  updateVoiceUI(playerEl);
+}
+
+function cycleVoiceSpeed(playerEl) {
+  const idx = VOICE_SPEEDS.indexOf(voiceSpeed);
+  voiceSpeed = VOICE_SPEEDS[(idx + 1) % VOICE_SPEEDS.length];
+  document.querySelectorAll(".voice-speed-btn").forEach((btn) => {
+    btn.textContent = `${voiceSpeed}x`;
+  });
+  if (voiceState.key) {
+    voiceAudio.playbackRate = voiceSpeed;
+  }
+}
+
+function setupVoiceAudioEvents() {
+  voiceAudio.addEventListener("play", () => updateVoiceUI(voiceState.el));
+  voiceAudio.addEventListener("pause", () => updateVoiceUI(voiceState.el));
+  voiceAudio.addEventListener("loadedmetadata", () =>
+    updateVoiceUI(voiceState.el),
+  );
+  voiceAudio.addEventListener("timeupdate", () => updateVoiceUI(voiceState.el));
+  voiceAudio.addEventListener("ended", () => {
+    voiceAudio.currentTime = 0;
+    updateVoiceUI(voiceState.el);
+  });
+}
+
+function buildVoicePlayerHTML(voiceKey, path, filename, showFilename = false) {
+  const safeKey = escapeHTML(voiceKey);
+  const safePath = escapeHTML(path);
+  const safeName = escapeHTML(filename || "Voice message");
+  const isActive = voiceState.key === voiceKey;
+  const playIcon = isActive && !voiceAudio.paused ? "❚❚" : "▶";
+
+  return `
+        <div class="voice-player ${showFilename ? "voice-player-drawer" : ""}"
+             data-voice-key="${safeKey}"
+             data-voice-src="${safePath}">
+            ${showFilename ? `<div class="voice-filename" title="${safeName}">${safeName}</div>` : ""}
+            <div class="voice-player-main">
+                <button type="button" class="voice-play-btn" data-voice-action="toggle" aria-label="Play or pause">${playIcon}</button>
+                <div class="voice-seek-wrap">
+                    <input type="range" class="voice-seek" min="0" max="1000" value="0" aria-label="Seek voice message">
+                    <div class="voice-controls-row">
+                        <span class="voice-time">0:00 / --:--</span>
+                        <div class="voice-btn-group">
+                            <button type="button" class="voice-mini-btn" data-voice-action="skip" data-skip="-5" title="Back 5 seconds">-5s</button>
+                            <button type="button" class="voice-mini-btn" data-voice-action="skip" data-skip="5" title="Forward 5 seconds">+5s</button>
+                            <button type="button" class="voice-mini-btn speed voice-speed-btn" data-voice-action="speed" title="Playback speed">${voiceSpeed}x</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    `;
+}
+
+// --- IMAGE LIGHTBOX ---
+function renderLightboxSlide() {
+  const modal = document.getElementById("lightbox");
+  const imgEl = document.getElementById("lightboxImg");
+  const titleEl = document.getElementById("lightboxTitle");
+  const counterEl = document.getElementById("lightboxCounter");
+  const openEl = document.getElementById("lightboxOpen");
+  const downloadEl = document.getElementById("lightboxDownload");
+  const prevBtn = document.getElementById("lightboxPrev");
+  const nextBtn = document.getElementById("lightboxNext");
+
+  if (!modal || !imgEl || !lightboxState.items.length) return;
+
+  const total = lightboxState.items.length;
+  const item = lightboxState.items[lightboxState.index];
+  const displayName =
+    item.filename || safeDecodeFilename(item.src.split("/").pop() || "image");
+
+  imgEl.src = item.src;
+  imgEl.alt = displayName;
+  if (titleEl) titleEl.textContent = displayName;
+  if (counterEl)
+    counterEl.textContent =
+      total > 1 ? `${lightboxState.index + 1} / ${total}` : "";
+  if (openEl) openEl.href = item.src;
+  if (downloadEl) {
+    downloadEl.href = item.src;
+    downloadEl.download = displayName;
+  }
+
+  if (prevBtn) prevBtn.classList.toggle("hidden", total <= 1);
+  if (nextBtn) nextBtn.classList.toggle("hidden", total <= 1);
+}
+
+function openLightbox(items, startIndex = 0) {
+  const modal = document.getElementById("lightbox");
+  if (!modal || !items.length) return;
+
+  lightboxState.items = items;
+  lightboxState.index = Math.max(0, Math.min(items.length - 1, startIndex));
+  renderLightboxSlide();
+  modal.classList.add("open");
+  modal.setAttribute("aria-hidden", "false");
+}
+
+function closeLightbox() {
+  const modal = document.getElementById("lightbox");
+  const imgEl = document.getElementById("lightboxImg");
+  if (!modal) return;
+  modal.classList.remove("open");
+  modal.setAttribute("aria-hidden", "true");
+  if (imgEl) imgEl.src = "";
+  lightboxState.items = [];
+  lightboxState.index = 0;
+}
+
+function stepLightbox(delta) {
+  const len = lightboxState.items.length;
+  if (len <= 1) return;
+  lightboxState.index = (lightboxState.index + delta + len) % len;
+  renderLightboxSlide();
+}
+
+function setupLightbox() {
+  const modal = document.getElementById("lightbox");
+  if (!modal) return;
+
+  document
+    .getElementById("lightboxClose")
+    ?.addEventListener("click", closeLightbox);
+  document.getElementById("lightboxPrev")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    stepLightbox(-1);
+  });
+  document.getElementById("lightboxNext")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    stepLightbox(1);
+  });
+
+  // Click backdrop outside image to close
+  modal.addEventListener("click", (e) => {
+    if (e.target === modal || e.target.classList.contains("lightbox-stage")) {
+      closeLightbox();
+    }
+  });
+
+  // Keyboard controls
+  document.addEventListener("keydown", (e) => {
+    if (!modal.classList.contains("open")) return;
+    if (e.key === "Escape") closeLightbox();
+    else if (e.key === "ArrowLeft") stepLightbox(-1);
+    else if (e.key === "ArrowRight") stepLightbox(1);
+  });
+
+  // Basic touch swipe for mobile
+  modal.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 1) return;
+      lightboxState.touchStartX = e.touches[0].clientX;
+      lightboxState.touchStartY = e.touches[0].clientY;
+    },
+    { passive: true },
+  );
+
+  modal.addEventListener(
+    "touchend",
+    (e) => {
+      if (e.changedTouches.length !== 1) return;
+      const dx = e.changedTouches[0].clientX - lightboxState.touchStartX;
+      const dy = e.changedTouches[0].clientY - lightboxState.touchStartY;
+      if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) {
+        stepLightbox(dx < 0 ? 1 : -1);
+      }
+    },
+    { passive: true },
+  );
 }
 
 // --- MOBILE NAVIGATION HELPERS ---
@@ -170,7 +475,6 @@ function observeLazyVideos(container) {
   if (!container) return;
   const videos = container.querySelectorAll("video[data-src]");
   if (!videoObserver) {
-    // Fallback for very old browsers without IntersectionObserver
     videos.forEach((v) => {
       if (!v.src && v.dataset.src) {
         v.preload = "metadata";
@@ -184,25 +488,94 @@ function observeLazyVideos(container) {
   });
 }
 
+function handleVoiceDelegatedEvents(container) {
+  container.addEventListener("click", (e) => {
+    const actionBtn = e.target.closest("[data-voice-action]");
+    if (!actionBtn) return;
+    const player = actionBtn.closest(".voice-player");
+    if (!player) return;
+
+    e.stopPropagation();
+    const action = actionBtn.dataset.voiceAction;
+    if (action === "toggle") {
+      toggleVoicePlayback(player);
+    } else if (action === "skip") {
+      skipVoice(player, Number(actionBtn.dataset.skip) || 0);
+    } else if (action === "speed") {
+      cycleVoiceSpeed(player);
+    }
+  });
+
+  container.addEventListener("input", (e) => {
+    if (!e.target.matches(".voice-seek")) return;
+    const player = e.target.closest(".voice-player");
+    if (!player) return;
+
+    if (voiceState.key !== player.dataset.voiceKey) return;
+    voiceState.isSeeking = true;
+    const dur = voiceAudio.duration;
+    if (Number.isFinite(dur) && dur > 0) {
+      const target = (Number(e.target.value) / 1000) * dur;
+      const timeEl = player.querySelector(".voice-time");
+      if (timeEl)
+        timeEl.textContent = `${formatAudioTime(target)} / ${formatAudioTime(dur)}`;
+    }
+  });
+
+  container.addEventListener("change", (e) => {
+    if (!e.target.matches(".voice-seek")) return;
+    const player = e.target.closest(".voice-player");
+    if (!player) return;
+
+    if (voiceState.key !== player.dataset.voiceKey) {
+      e.target.value = "0";
+      return;
+    }
+    const dur = voiceAudio.duration;
+    if (Number.isFinite(dur) && dur > 0) {
+      voiceAudio.currentTime = (Number(e.target.value) / 1000) * dur;
+    }
+    voiceState.isSeeking = false;
+    updateVoiceUI(player);
+  });
+}
+
 function setupEventDelegation() {
   const msgContainer = document.getElementById("messageContainer");
   if (msgContainer) {
+    handleVoiceDelegatedEvents(msgContainer);
+
     msgContainer.addEventListener("click", (e) => {
-      const searchItem = e.target.closest(".search-result-item");
-      if (searchItem && searchItem.dataset.id) {
-        window.jumpToMessage(Number(searchItem.dataset.id));
+      const img = e.target.closest(".media-container img");
+      if (img && img.src) {
+        e.stopPropagation();
+        const allImgs = Array.from(
+          msgContainer.querySelectorAll(".media-container img"),
+        );
+        const items = allImgs.map((el) => ({
+          src: el.src,
+          filename: el.dataset.filename || "",
+        }));
+        openLightbox(items, Math.max(0, allImgs.indexOf(img)));
         return;
       }
 
-      const img = e.target.closest(".media-container img");
-      if (img && img.src) {
-        window.open(img.src, "_blank");
+      // Don't jump to message when interacting with links/video/voice controls inside search results
+      if (e.target.closest(".voice-player, video, a.wa-link, a.doc-card")) {
+        return;
+      }
+
+      const searchItem = e.target.closest(".search-result-item");
+      if (searchItem && searchItem.dataset.id) {
+        window.jumpToMessage(Number(searchItem.dataset.id));
       }
     });
   }
 
   const drawerContent = document.getElementById("drawerContent");
   if (drawerContent) {
+    handleVoiceDelegatedEvents(drawerContent);
+
     drawerContent.addEventListener("click", (e) => {
       const menuItem = e.target.closest(".ctx-menu-item");
       if (menuItem) {
@@ -241,13 +614,22 @@ function setupEventDelegation() {
 
       const img = e.target.closest(".grid-item img");
       if (img && img.src) {
-        window.open(img.src, "_blank");
+        const allImgs = Array.from(
+          drawerContent.querySelectorAll(".grid-item img"),
+        );
+        const items = allImgs.map((el) => ({
+          src: el.src,
+          filename: el.dataset.filename || "",
+        }));
+        openLightbox(items, Math.max(0, allImgs.indexOf(img)));
       }
     });
   }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  setupVoiceAudioEvents();
+  setupLightbox();
   initVideoObserver();
   setupEventDelegation();
   initApp();
@@ -303,7 +685,6 @@ document.addEventListener("DOMContentLoaded", () => {
     { passive: true },
   );
 
-  // If resizing from mobile to desktop while drawer was deferred, populate it now
   window.addEventListener("resize", () => {
     if (window.innerWidth > 768 && currentChatID && renderState.drawerDirty) {
       renderMediaDrawer(true);
@@ -460,8 +841,9 @@ async function openChatSession(displayID, folders) {
   searchAbortController = abortController(searchAbortController);
   mediaAbortController = abortController(mediaAbortController);
   stopActivePreview();
+  resetVoicePlayer();
+  closeLightbox();
 
-  // Slide chat into view on mobile
   const chatArea = document.getElementById("chatArea");
   if (chatArea) chatArea.classList.add("active");
   const drawer = document.getElementById("mediaDrawer");
@@ -503,7 +885,6 @@ async function openChatSession(displayID, folders) {
   tabs.forEach((t) => t.classList.remove("active"));
   if (tabs.length > 0) tabs[0].classList.add("active");
 
-  // Clear drawer immediately so old chat's media doesn't linger
   if (videoObserver) videoObserver.disconnect();
   const drawerContent = document.getElementById("drawerContent");
   if (drawerContent) drawerContent.innerHTML = "";
@@ -539,7 +920,6 @@ async function openChatSession(displayID, folders) {
     lruSet(chatLatestCache, chatKey, data, MAX_CHAT_CACHE);
     applyLatestChatData(container, data);
 
-    // Only load media drawer immediately if visible (desktop)
     if (isDrawerVisible()) {
       renderMediaDrawer(true);
     }
@@ -584,6 +964,7 @@ window.jumpToMessage = async (msgId) => {
 
   chatAbortController = abortController(chatAbortController);
   searchAbortController = abortController(searchAbortController);
+  resetVoicePlayer();
 
   renderState.isSearching = false;
   renderState.isHistoryView = true;
@@ -794,6 +1175,11 @@ function pruneDOM(direction) {
       renderState.hasMoreAfter = true;
     }
   }
+
+  // Prevent ghost audio playing if active voice bubble was pruned out of DOM
+  if (voiceState.el && !voiceState.el.isConnected) {
+    resetVoicePlayer();
+  }
 }
 
 function renderMessageChunk(chunk, position) {
@@ -888,7 +1274,7 @@ function buildMediaItemsHTML(items, tab) {
     if (tab === "images") {
       html += `<div class="grid-item">
                         <div class="grid-content">
-                            <img src="${safePath}" loading="lazy">
+                            <img src="${safePath}" loading="lazy" data-filename="${safeFilename}">
                         </div>
                      </div>`;
     } else if (tab === "videos") {
@@ -903,6 +1289,13 @@ function buildMediaItemsHTML(items, tab) {
                             <button class="ctx-menu-item" data-action="download" data-path="${safePath}" data-filename="${safeFilename}">Download</button>
                         </div>
                      </div>`;
+    } else if (tab === "audio") {
+      html += buildVoicePlayerHTML(
+        `drawer-${item.id}`,
+        item.path,
+        item.filename,
+        true,
+      );
     } else {
       html += `<a href="${safePath}" target="_blank" class="doc-card">
                         <div class="doc-icon">${escapeHTML(item.ext)}</div>
@@ -924,6 +1317,9 @@ async function renderMediaDrawer(reset = false) {
 
   if (reset) {
     stopActivePreview();
+    if (voiceState.el && container.contains(voiceState.el)) {
+      resetVoicePlayer();
+    }
     if (videoObserver) videoObserver.disconnect();
     mediaAbortController = abortController(mediaAbortController);
     renderState.mediaLoading = false;
@@ -939,7 +1335,6 @@ async function renderMediaDrawer(reset = false) {
       container.className = "drawer-content doc-list";
     }
 
-    // Serve cached tab immediately if available
     const cached = lruGet(mediaCache, cacheKey);
     if (cached) {
       renderState.mediaOffset = cached.offset;
@@ -1014,7 +1409,6 @@ async function renderMediaDrawer(reset = false) {
   } finally {
     if (mediaSeq === renderState.activeMediaSeq) {
       renderState.mediaLoading = false;
-      // If tall screen didn't overflow yet and more items exist, fetch next page so user can scroll
       if (
         activeTab === currentTab &&
         renderState.mediaHasMore &&
@@ -1035,8 +1429,8 @@ window.playPreview = (id) => {
 
   if (video.paused) {
     stopActivePreview();
+    if (!voiceAudio.paused) voiceAudio.pause();
 
-    // Ensure lazy video src is attached if clicked before IntersectionObserver fired
     if (!video.src && video.dataset.src) {
       video.src = video.dataset.src;
     }
@@ -1072,13 +1466,9 @@ window.toggleMenu = (event, id) => {
   });
 
   if (targetMenu.style.display === "none") {
-    if (event && event.currentTarget) {
-      const btnRect = event.currentTarget.getBoundingClientRect();
-      targetMenu.style.top = btnRect.bottom + 5 + "px";
-      targetMenu.style.right = window.innerWidth - btnRect.right + "px";
-      targetMenu.style.left = "auto";
-    } else if (event && event.target) {
-      const btnRect = event.target.getBoundingClientRect();
+    const anchor = event && (event.currentTarget || event.target);
+    if (anchor) {
+      const btnRect = anchor.getBoundingClientRect();
       targetMenu.style.top = btnRect.bottom + 5 + "px";
       targetMenu.style.right = window.innerWidth - btnRect.right + "px";
       targetMenu.style.left = "auto";
@@ -1127,6 +1517,7 @@ window.toggleMerge = (event, baseName) => {
   localStorage.setItem(key, isMerged ? "false" : "true");
 
   if (isMerged && currentChatID === baseName) {
+    resetVoicePlayer();
     document.getElementById("messageContainer").innerHTML = "";
     document.getElementById("chatTitle").innerText = "Select a Chat";
     currentChatID = null;
@@ -1144,6 +1535,7 @@ async function handleSearch(query) {
   const container = document.getElementById("messageContainer");
 
   searchAbortController = abortController(searchAbortController);
+  resetVoicePlayer();
 
   if (!query) {
     renderState.isSearching = false;
@@ -1189,18 +1581,10 @@ async function handleSearch(query) {
       return;
     }
 
-    const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const regex = new RegExp(`(${escapedQuery})(?![^<>]*>)(?![^&;]*;)`, "gi");
-
     let html = "";
     matches.forEach((msg) => {
       const isMe = msg.sender.includes(MY_NAME);
-      let content = formatMessageContent(msg);
-
-      if (!msg.isMedia) {
-        content = content.replace(regex, '<span class="highlight">$1</span>');
-      }
-
+      const content = formatMessageContent(msg, query);
       const senderColor = isMe
         ? "var(--bubble-text-me)"
         : stringToColor(msg.sender);
@@ -1249,11 +1633,93 @@ function escapeHTML(str) {
     .replace(/'/g, "&#039;");
 }
 
-function formatMessageContent(msg) {
-  const safeText = escapeHTML(msg.text);
-  const safeCleanText = escapeHTML(msg.cleanText);
+function highlightHTMLTextNodes(html, query) {
+  if (!query || !html) return html;
+  const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(
+    `(&(?:#\\d+|#x[\\da-f]+|[a-z]+);)|(${escapedQuery})`,
+    "gi",
+  );
+  return html
+    .split(/(<[^>]+>)/g)
+    .map((part, idx) => {
+      if (idx % 2 === 1) return part; // Never touch HTML tags
+      return part.replace(re, (m, entity, hit) =>
+        entity ? entity : `<span class="highlight">${hit}</span>`,
+      );
+    })
+    .join("");
+}
 
-  if (!msg.isMedia) return safeText.replace(/\n/g, "<br>");
+function applyInlineMarkdown(escapedSegment) {
+  let out = escapedSegment;
+  // Bold: *text*
+  out = out.replace(
+    /(^|[\s(\[{_~>;])\*([^\s*](?:[^*\n]*[^\s*])?)\*(?=$|[\s)\]}.,!?:;_~<])/g,
+    "$1<strong>$2</strong>",
+  );
+  // Italic: _text_
+  out = out.replace(
+    /(^|[\s(\[{*~>;])_([^\s_](?:[^_\n]*[^\s_])?)_(?=$|[\s)\]}.,!?:;*~<])/g,
+    "$1<em>$2</em>",
+  );
+  // Strikethrough: ~text~
+  out = out.replace(
+    /(^|[\s(\[{*_>;])~([^\s~](?:[^~\n]*[^\s~])?)~(?=$|[\s)\]}.,!?:;*_<])/g,
+    "$1<del>$2</del>",
+  );
+  return out;
+}
+
+function formatWhatsAppText(rawText, highlightQuery = "") {
+  if (!rawText) return "";
+
+  // Split out code blocks, inline code, and URLs so markdown doesn't mangle them
+  const tokenRe = /(```[\s\S]+?```|`[^`\n]+`|https?:\/\/[^\s<>]+)/g;
+  const parts = rawText.split(tokenRe);
+
+  const html = parts
+    .map((part, idx) => {
+      if (!part) return "";
+
+      if (idx % 2 === 1) {
+        if (
+          part.startsWith("```") &&
+          part.endsWith("```") &&
+          part.length >= 6
+        ) {
+          const inner = escapeHTML(part.slice(3, -3).replace(/^\n/, ""));
+          return `<pre class="wa-codeblock"><code>${inner}</code></pre>`;
+        }
+        if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+          return `<code class="wa-code">${escapeHTML(part.slice(1, -1))}</code>`;
+        }
+        if (/^https?:\/\//i.test(part)) {
+          // Keep trailing punctuation outside the link
+          const match = part.match(/^(.*?)([.,!?:;)\]]*)$/);
+          const url = match ? match[1] : part;
+          const trail = match ? match[2] : "";
+          const safeUrl = escapeHTML(url);
+          return `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" class="wa-link">${safeUrl}</a>${escapeHTML(trail)}`;
+        }
+      }
+
+      const formatted = applyInlineMarkdown(escapeHTML(part));
+      return formatted.replace(/\n/g, "<br>");
+    })
+    .join("");
+
+  return highlightQuery ? highlightHTMLTextNodes(html, highlightQuery) : html;
+}
+
+function formatMessageContent(msg, highlightQuery = "") {
+  if (!msg.isMedia) {
+    return formatWhatsAppText(msg.text, highlightQuery);
+  }
+
+  const captionHtml = msg.cleanText
+    ? `<div class="media-caption">${formatWhatsAppText(msg.cleanText, highlightQuery)}</div>`
+    : "";
 
   if (msg.isMissing) {
     return `
@@ -1264,18 +1730,19 @@ function formatMessageContent(msg) {
                     <div style="font-size:9px; opacity:0.7">${escapeHTML(msg.filename)}</div>
                 </div>
             </div>
-            ${safeCleanText}
+            ${captionHtml}
         `;
   }
 
   const fullPath = `${encodeURIComponent(msg.folder)}/${encodeURIComponent(msg.filename)}`;
+  const safeFilename = escapeHTML(msg.filename);
 
   if (msg.mediaType === "image") {
     return `
             <div class="media-container">
-                <img src="${fullPath}" loading="lazy">
+                <img src="${fullPath}" loading="lazy" data-filename="${safeFilename}">
             </div>
-            ${safeCleanText}
+            ${captionHtml}
         `;
   }
 
@@ -1284,15 +1751,22 @@ function formatMessageContent(msg) {
             <div class="media-container">
                 <video controls preload="metadata" src="${fullPath}#t=0.1"></video>
             </div>
-            ${safeCleanText}
+            ${captionHtml}
+        `;
+  }
+
+  if (msg.mediaType === "audio") {
+    return `
+            ${buildVoicePlayerHTML(`msg-${msg.id}`, fullPath, msg.filename, false)}
+            ${captionHtml}
         `;
   }
 
   return `
-        ${safeCleanText}
+        ${captionHtml}
         <a href="${fullPath}" target="_blank" class="doc-card">
             <div class="doc-icon">${escapeHTML((msg.filename || "").split(".").pop())}</div>
-            <div style="overflow:hidden; text-overflow:ellipsis;">${escapeHTML(msg.filename)}</div>
+            <div style="overflow:hidden; text-overflow:ellipsis;">${safeFilename}</div>
         </a>
     `;
 }
