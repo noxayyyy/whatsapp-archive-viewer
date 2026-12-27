@@ -1109,7 +1109,7 @@ async function handleMessageScroll() {
     const container = document.getElementById('messageContainer');
     const loadSeq = renderState.activeLoadSeq;
 
-    if (container.scrollTop <= 40 && renderState.hasMoreBefore && renderState.firstCursor) {
+    if (container.scrollTop <= 300 && renderState.hasMoreBefore && renderState.firstCursor) {
         renderState.isLoadingMsgs = true;
         chatAbortController = abortController(chatAbortController);
         chatAbortController = new AbortController();
@@ -1142,7 +1142,7 @@ async function handleMessageScroll() {
             }
         }
     } else if (
-        container.scrollHeight - container.scrollTop <= container.clientHeight + 100 &&
+        container.scrollHeight - container.scrollTop <= container.clientHeight + 400 &&
         renderState.hasMoreAfter &&
         renderState.lastCursor
     ) {
@@ -1191,6 +1191,26 @@ function getCursorFromEl(el) {
     };
 }
 
+function getVisibleAnchor(container) {
+    const cTop = container.getBoundingClientRect().top;
+    const msgs = container.querySelectorAll('.msg');
+    for (let i = 0; i < msgs.length; i++) {
+        const rect = msgs[i].getBoundingClientRect();
+        if (rect.bottom > cTop) {
+            return { el: msgs[i], top: rect.top };
+        }
+    }
+    return null;
+}
+
+function restoreAnchor(container, anchor) {
+    if (!anchor || !anchor.el || !anchor.el.isConnected) return;
+    const diff = anchor.el.getBoundingClientRect().top - anchor.top;
+    if (Math.abs(diff) > 0.5) {
+        container.scrollTop += diff;
+    }
+}
+
 function pruneDOM(direction) {
     const container = document.getElementById('messageContainer');
     const msgEls = container.querySelectorAll('.msg');
@@ -1200,15 +1220,17 @@ function pruneDOM(direction) {
     const children = Array.from(container.children);
 
     if (direction === 'top') {
-        let removedHeight = 0;
+        const anchor = getVisibleAnchor(container);
         let removedMsgs = 0;
+
         for (let i = 0; i < children.length && removedMsgs < toRemove; i++) {
             const el = children[i];
-            removedHeight += el.offsetHeight;
             if (el.classList.contains('msg')) removedMsgs++;
             el.remove();
         }
-        container.scrollTop = Math.max(0, container.scrollTop - removedHeight);
+
+        // Exact subpixel restoration (accounts for margins, flex gap, dividers, and clamping)
+        restoreAnchor(container, anchor);
 
         const firstMsg = container.querySelector('.msg');
         if (firstMsg) {
@@ -1230,7 +1252,6 @@ function pruneDOM(direction) {
         }
     }
 
-    // Prevent ghost audio playing if active voice bubble was pruned out of DOM
     if (voiceState.el && !voiceState.el.isConnected) {
         resetVoicePlayer();
     }
@@ -1238,7 +1259,7 @@ function pruneDOM(direction) {
 
 function renderMessageChunk(chunk, position) {
     const container = document.getElementById('messageContainer');
-    const oldScrollHeight = container.scrollHeight;
+    const anchor = position === 'top' ? getVisibleAnchor(container) : null;
 
     let html = '';
     let lastDate = '';
@@ -1286,8 +1307,7 @@ function renderMessageChunk(chunk, position) {
     } else {
         container.insertAdjacentHTML('afterbegin', html);
         dedupeAdjacentDateDividers(container);
-        const newScrollHeight = container.scrollHeight;
-        container.scrollTop = newScrollHeight - oldScrollHeight;
+        restoreAnchor(container, anchor);
     }
 }
 

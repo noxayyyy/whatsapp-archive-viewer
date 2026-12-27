@@ -326,6 +326,7 @@ body {
 	display: flex;
 	flex-direction: column;
 	gap: 2px;
+	overflow-anchor: none;
 }
 
 .date-divider {
