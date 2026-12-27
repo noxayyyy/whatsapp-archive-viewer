@@ -104,6 +104,9 @@ function formatMessageRow(array $row): array {
         'thumb'        => ($row['media_type'] === 'video' && !$row['is_missing'] && !empty($row['filename']))
             ? getVideoThumbPath($row['chat_id'], $row['filename'])
             : null,
+        'duration'     => (isset($row['duration_sec']) && $row['duration_sec'] !== null && (float)$row['duration_sec'] > 0)
+            ? (float)$row['duration_sec']
+            : null,
     ];
 }
 
@@ -461,7 +464,7 @@ function handleMedia(PDO $pdo): void {
     $in = placeholders(count($folders));
     $fetch = $limit + 1;
 
-    $sql = "SELECT id, chat_id, filename, sender, date_str, timestamp, seq
+    $sql = "SELECT id, chat_id, filename, sender, date_str, duration_sec, timestamp, seq
             FROM messages
             WHERE chat_id IN ($in)
               AND is_media = 1
@@ -490,6 +493,9 @@ function handleMedia(PDO $pdo): void {
             'ext'      => strtolower(pathinfo($filename, PATHINFO_EXTENSION)),
             'path'     => rawurlencode($folder) . '/' . rawurlencode($filename),
             'thumb'    => ($mediaType === 'video') ? getVideoThumbPath($folder, $filename) : null,
+            'duration' => ($r['duration_sec'] !== null && (float)$r['duration_sec'] > 0)
+                ? (float)$r['duration_sec']
+                : null,
         ];
     }, $rows);
 

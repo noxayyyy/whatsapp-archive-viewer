@@ -1362,29 +1362,32 @@ body {
 
 /* --- AUDIO DRAWER SENDER + DATE HEADER --- */
 .voice-drawer-top {
-	align-items: flex-start;
-}
-
-.voice-drawer-meta {
 	display: flex;
-	flex-direction: column;
-	align-items: flex-start;
-	gap: 1px;
-	flex: 1;
-	min-width: 0;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
 }
 
 .voice-sender {
+	flex: 1;
+	min-width: 0;
 	font-size: 12px;
 	font-weight: 600;
 	white-space: nowrap;
 	overflow: hidden;
 	text-overflow: ellipsis;
-	max-width: 100%;
+}
+
+.voice-drawer-right {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	flex-shrink: 0;
 }
 
 .voice-date {
 	font-size: 10.5px;
 	color: var(--text-secondary);
 	font-family: var(--font-mono);
+	white-space: nowrap;
 }

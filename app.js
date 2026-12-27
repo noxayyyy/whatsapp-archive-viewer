@@ -46,6 +46,24 @@ let voiceState = {
     el: null,
     isSeeking: false
 };
+const audioDurationCache = new Map();
+
+function getKnownDuration(src, fallback = null) {
+    if (src && audioDurationCache.has(src)) {
+        return audioDurationCache.get(src);
+    }
+    if (Number.isFinite(fallback) && fallback > 0) {
+        if (src) audioDurationCache.set(src, fallback);
+        return fallback;
+    }
+    return NaN;
+}
+
+function cacheActiveVoiceDuration() {
+    if (voiceState.src && Number.isFinite(voiceAudio.duration) && voiceAudio.duration > 0) {
+        audioDurationCache.set(voiceState.src, voiceAudio.duration);
+    }
+}
 
 // Lightbox gallery state
 let lightboxState = {
@@ -176,9 +194,10 @@ function resetVoiceUI(el) {
     const playBtn = el.querySelector('.voice-play-btn');
     const seek = el.querySelector('.voice-seek');
     const timeEl = el.querySelector('.voice-time');
+    const knownDur = getKnownDuration(el.dataset.voiceSrc);
     if (playBtn) playBtn.textContent = '▶';
     if (seek) seek.value = '0';
-    if (timeEl) timeEl.textContent = '0:00 / --:--';
+    if (timeEl) timeEl.textContent = `0:00 / ${formatAudioTime(knownDur)}`;
 }
 
 function updateVoiceUI(el) {
@@ -192,13 +211,50 @@ function updateVoiceUI(el) {
     if (speedBtn) speedBtn.textContent = `${voiceSpeed}x`;
 
     const cur = voiceAudio.currentTime || 0;
-    const dur = voiceAudio.duration;
+    const liveDur = voiceAudio.duration;
+    const dur = (Number.isFinite(liveDur) && liveDur > 0)
+        ? liveDur
+        : getKnownDuration(voiceState.src);
+
     if (timeEl) {
         timeEl.textContent = `${formatAudioTime(cur)} / ${formatAudioTime(dur)}`;
     }
     if (seek && !voiceState.isSeeking) {
         seek.value = (Number.isFinite(dur) && dur > 0) ? String(Math.round((cur / dur) * 1000)) : '0';
     }
+}
+
+function setupVoiceAudioEvents() {
+    voiceAudio.addEventListener('play', () => updateVoiceUI(voiceState.el));
+    voiceAudio.addEventListener('pause', () => updateVoiceUI(voiceState.el));
+    voiceAudio.addEventListener('loadedmetadata', () => {
+        cacheActiveVoiceDuration();
+        updateVoiceUI(voiceState.el);
+    });
+    voiceAudio.addEventListener('durationchange', () => {
+        cacheActiveVoiceDuration();
+        updateVoiceUI(voiceState.el);
+    });
+    voiceAudio.addEventListener('timeupdate', () => updateVoiceUI(voiceState.el));
+    voiceAudio.addEventListener('ended', () => {
+        voiceAudio.currentTime = 0;
+        updateVoiceUI(voiceState.el);
+    });
+}
+
+function skipVoice(playerEl, deltaSec) {
+    const key = playerEl.dataset.voiceKey;
+    if (voiceState.key !== key) {
+        toggleVoicePlayback(playerEl);
+        return;
+    }
+    const dur = (Number.isFinite(voiceAudio.duration) && voiceAudio.duration > 0)
+        ? voiceAudio.duration
+        : getKnownDuration(voiceState.src);
+    if (!Number.isFinite(dur) || dur <= 0) return;
+    const next = Math.max(0, Math.min(dur, voiceAudio.currentTime + deltaSec));
+    voiceAudio.currentTime = next;
+    updateVoiceUI(playerEl);
 }
 
 function resetVoicePlayer() {
@@ -247,18 +303,6 @@ function toggleVoicePlayback(playerEl) {
     updateVoiceUI(playerEl);
 }
 
-function skipVoice(playerEl, deltaSec) {
-    const key = playerEl.dataset.voiceKey;
-    if (voiceState.key !== key) {
-        toggleVoicePlayback(playerEl);
-        return;
-    }
-    if (!Number.isFinite(voiceAudio.duration) || voiceAudio.duration <= 0) return;
-    const next = Math.max(0, Math.min(voiceAudio.duration, voiceAudio.currentTime + deltaSec));
-    voiceAudio.currentTime = next;
-    updateVoiceUI(playerEl);
-}
-
 function cycleVoiceSpeed(playerEl) {
     const idx = VOICE_SPEEDS.indexOf(voiceSpeed);
     voiceSpeed = VOICE_SPEEDS[(idx + 1) % VOICE_SPEEDS.length];
@@ -270,21 +314,11 @@ function cycleVoiceSpeed(playerEl) {
     }
 }
 
-function setupVoiceAudioEvents() {
-    voiceAudio.addEventListener('play', () => updateVoiceUI(voiceState.el));
-    voiceAudio.addEventListener('pause', () => updateVoiceUI(voiceState.el));
-    voiceAudio.addEventListener('loadedmetadata', () => updateVoiceUI(voiceState.el));
-    voiceAudio.addEventListener('timeupdate', () => updateVoiceUI(voiceState.el));
-    voiceAudio.addEventListener('ended', () => {
-        voiceAudio.currentTime = 0;
-        updateVoiceUI(voiceState.el);
-    });
-}
-
-function buildVoicePlayerHTML(voiceKey, path, filename, drawerMeta = null) {
+function buildVoicePlayerHTML(voiceKey, path, filename, drawerMeta = null, initialDuration = null) {
     const safeKey = escapeHTML(voiceKey);
     const safePath = escapeHTML(path);
     const isDrawer = Boolean(drawerMeta);
+    const knownDur = getKnownDuration(path, initialDuration);
 
     let headerHtml = '';
     if (isDrawer) {
@@ -294,11 +328,11 @@ function buildVoicePlayerHTML(voiceKey, path, filename, drawerMeta = null) {
         const dateFormatted = formatDateDDMMYYYY(drawerMeta.date || '');
         headerHtml = `
             <div class="voice-drawer-top">
-                <div class="voice-drawer-meta">
-                    <span class="voice-sender" style="color:${senderColor}">${escapeHTML(sender)}</span>
+                <span class="voice-sender" style="color:${senderColor}">${escapeHTML(sender)}</span>
+                <div class="voice-drawer-right">
                     <span class="voice-date">${escapeHTML(dateFormatted)}</span>
+                    ${drawerMeta.msgId ? `<button type="button" class="jump-msg-btn compact" data-jump-id="${drawerMeta.msgId}" title="Go to message" aria-label="Go to message">${JUMP_ICON_SVG}</button>` : ''}
                 </div>
-                ${drawerMeta.msgId ? `<button type="button" class="jump-msg-btn compact" data-jump-id="${drawerMeta.msgId}" title="Go to message" aria-label="Go to message">${JUMP_ICON_SVG}</button>` : ''}
             </div>`;
     }
 
@@ -315,7 +349,7 @@ function buildVoicePlayerHTML(voiceKey, path, filename, drawerMeta = null) {
                 <div class="voice-seek-wrap">
                     <input type="range" class="voice-seek" min="0" max="1000" value="0" aria-label="Seek voice message">
                     <div class="voice-controls-row">
-                        <span class="voice-time">0:00 / --:--</span>
+                        <span class="voice-time">0:00 / ${formatAudioTime(knownDur)}</span>
                         <div class="voice-btn-group">
                             <button type="button" class="voice-mini-btn" data-voice-action="skip" data-skip="-5" title="Back 5 seconds">-5s</button>
                             <button type="button" class="voice-mini-btn" data-voice-action="skip" data-skip="5" title="Forward 5 seconds">+5s</button>
@@ -1305,7 +1339,7 @@ function buildMediaItemsHTML(items, tab) {
                 sender: item.sender,
                 date: item.date,
                 msgId: item.id
-            });
+            }, item.duration);
         } else {
             html += `<div class="doc-card-row">
                         <a href="${safePath}" target="_blank" class="doc-card">
@@ -1749,7 +1783,7 @@ function formatMessageContent(msg, highlightQuery = '') {
 
     if (msg.mediaType === 'audio') {
         return `
-            ${buildVoicePlayerHTML(`msg-${msg.id}`, fullPath, msg.filename, null)}
+            ${buildVoicePlayerHTML(`msg-${msg.id}`, fullPath, msg.filename, null, msg.duration)}
             ${captionHtml}
         `;
     }

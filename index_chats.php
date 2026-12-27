@@ -93,6 +93,18 @@ $pdo->exec("
         ON messages(chat_id, is_media, is_missing, media_type, timestamp, seq, id);
 ");
 
+// Ensure duration_sec column exists on older DBs
+$hasDurCol = false;
+foreach ($pdo->query('PRAGMA table_info(messages)')->fetchAll() as $col) {
+    if ($col['name'] === 'duration_sec') {
+        $hasDurCol = true;
+        break;
+    }
+}
+if (!$hasDurCol) {
+    $pdo->exec('ALTER TABLE messages ADD COLUMN duration_sec REAL;');
+}
+
 if ($ftsEnabled) {
     $pdo->exec("
         CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
