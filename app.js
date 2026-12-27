@@ -125,6 +125,17 @@ function formatAudioTime(seconds) {
     return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+function formatDateDDMMYYYY(dateStr) {
+    if (!dateStr) return '';
+    const parts = dateStr.split('/');
+    if (parts.length !== 3) return dateStr;
+    const dd = parts[0].padStart(2, '0');
+    const mm = parts[1].padStart(2, '0');
+    let yyyy = parts[2];
+    if (yyyy.length === 2) yyyy = String(2000 + parseInt(yyyy, 10));
+    return `${dd}/${mm}/${yyyy}`;
+}
+
 function safeDecodeFilename(str) {
     try {
         return decodeURIComponent(str);
@@ -270,22 +281,32 @@ function setupVoiceAudioEvents() {
     });
 }
 
-function buildVoicePlayerHTML(voiceKey, path, filename, showFilename = false, msgId = null) {
+function buildVoicePlayerHTML(voiceKey, path, filename, drawerMeta = null) {
     const safeKey = escapeHTML(voiceKey);
     const safePath = escapeHTML(path);
-    const safeName = escapeHTML(filename || 'Voice message');
+    const isDrawer = Boolean(drawerMeta);
+
+    let headerHtml = '';
+    if (isDrawer) {
+        const sender = drawerMeta.sender || 'Unknown';
+        const isMe = sender.includes(MY_NAME);
+        const senderColor = isMe ? 'var(--accent-color)' : stringToColor(sender);
+        const dateFormatted = formatDateDDMMYYYY(drawerMeta.date || '');
+        headerHtml = `
+            <div class="voice-drawer-top">
+                <div class="voice-drawer-meta">
+                    <span class="voice-sender" style="color:${senderColor}">${escapeHTML(sender)}</span>
+                    <span class="voice-date">${escapeHTML(dateFormatted)}</span>
+                </div>
+                ${drawerMeta.msgId ? `<button type="button" class="jump-msg-btn compact" data-jump-id="${drawerMeta.msgId}" title="Go to message" aria-label="Go to message">${JUMP_ICON_SVG}</button>` : ''}
+            </div>`;
+    }
+
     const isActive = voiceState.key === voiceKey;
     const playIcon = (isActive && !voiceAudio.paused) ? '❚❚' : '▶';
 
-    const headerHtml = showFilename
-        ? `<div class="voice-drawer-top">
-               <div class="voice-filename" title="${safeName}">${safeName}</div>
-               ${msgId ? `<button type="button" class="jump-msg-btn compact" data-jump-id="${msgId}" title="Go to message" aria-label="Go to message">${JUMP_ICON_SVG}</button>` : ''}
-           </div>`
-        : '';
-
     return `
-        <div class="voice-player ${showFilename ? 'voice-player-drawer' : ''}"
+        <div class="voice-player ${isDrawer ? 'voice-player-drawer' : ''}"
              data-voice-key="${safeKey}"
              data-voice-src="${safePath}">
             ${headerHtml}
@@ -494,7 +515,7 @@ function initVideoObserver() {
 
 function observeLazyVideos(container) {
     if (!container) return;
-    const videos = container.querySelectorAll('video[data-src]');
+    const videos = container.querySelectorAll('video[data-src]:not([poster])');
     if (!videoObserver) {
         videos.forEach(v => {
             if (!v.src && v.dataset.src) {
@@ -1265,9 +1286,11 @@ function buildMediaItemsHTML(items, tab) {
                         <button type="button" class="item-jump-btn" data-jump-id="${item.id}" title="Go to message" aria-label="Go to message">${JUMP_ICON_SVG}</button>
                      </div>`;
         } else if (tab === 'videos') {
+            const posterAttr = item.thumb ? ` poster="${escapeHTML(item.thumb)}"` : '';
+            const srcAttr = item.thumb ? safePath : `${safePath}#t=0.1`;
             html += `<div class="grid-item video-item" id="vid-${safeId}" data-vid-id="${safeId}">
                         <div class="grid-content">
-                            <video data-src="${safePath}#t=0.1" preload="none" muted playsinline></video>
+                            <video data-src="${srcAttr}"${posterAttr} preload="none" muted playsinline></video>
                             <div class="mini-play-btn">▶</div>
                         </div>
                         <button class="item-menu-btn video-menu-btn">⋮</button>
@@ -1278,7 +1301,11 @@ function buildMediaItemsHTML(items, tab) {
                         </div>
                      </div>`;
         } else if (tab === 'audio') {
-            html += buildVoicePlayerHTML(`drawer-${item.id}`, item.path, item.filename, true, item.id);
+            html += buildVoicePlayerHTML(`drawer-${item.id}`, item.path, item.filename, {
+                sender: item.sender,
+                date: item.date,
+                msgId: item.id
+            });
         } else {
             html += `<div class="doc-card-row">
                         <a href="${safePath}" target="_blank" class="doc-card">
@@ -1709,9 +1736,12 @@ function formatMessageContent(msg, highlightQuery = '') {
     }
 
     if (msg.mediaType === 'video') {
+        const posterAttr = msg.thumb ? ` poster="${escapeHTML(msg.thumb)}"` : '';
+        const preloadAttr = msg.thumb ? 'none' : 'metadata';
+        const videoSrc = msg.thumb ? fullPath : `${fullPath}#t=0.1`;
         return `
             <div class="media-container">
-                <video controls preload="metadata" src="${fullPath}#t=0.1"></video>
+                <video controls preload="${preloadAttr}"${posterAttr} src="${videoSrc}"></video>
             </div>
             ${captionHtml}
         `;
@@ -1719,7 +1749,7 @@ function formatMessageContent(msg, highlightQuery = '') {
 
     if (msg.mediaType === 'audio') {
         return `
-            ${buildVoicePlayerHTML(`msg-${msg.id}`, fullPath, msg.filename, false)}
+            ${buildVoicePlayerHTML(`msg-${msg.id}`, fullPath, msg.filename, null)}
             ${captionHtml}
         `;
     }

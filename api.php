@@ -77,6 +77,14 @@ function placeholders(int $count): string {
     return implode(',', array_fill(0, $count, '?'));
 }
 
+function getVideoThumbPath(string $folder, string $filename): ?string {
+    $thumbFile = sha1($folder . "\0" . $filename) . '.jpg';
+    if (is_file(__DIR__ . '/thumbs/' . $thumbFile)) {
+        return 'thumbs/' . $thumbFile;
+    }
+    return null;
+}
+
 function formatMessageRow(array $row): array {
     return [
         'id'           => (int)$row['id'],
@@ -93,6 +101,9 @@ function formatMessageRow(array $row): array {
         'mediaType'    => $row['media_type'],
         'filename'     => $row['filename'],
         'isMissing'    => (bool)$row['is_missing'],
+        'thumb'        => ($row['media_type'] === 'video' && !$row['is_missing'] && !empty($row['filename']))
+            ? getVideoThumbPath($row['chat_id'], $row['filename'])
+            : null,
     ];
 }
 
@@ -450,7 +461,7 @@ function handleMedia(PDO $pdo): void {
     $in = placeholders(count($folders));
     $fetch = $limit + 1;
 
-    $sql = "SELECT id, chat_id, filename, timestamp, seq
+    $sql = "SELECT id, chat_id, filename, sender, date_str, timestamp, seq
             FROM messages
             WHERE chat_id IN ($in)
               AND is_media = 1
@@ -467,15 +478,18 @@ function handleMedia(PDO $pdo): void {
         array_pop($rows);
     }
 
-    $items = array_map(function ($r) {
+    $items = array_map(function ($r) use ($mediaType) {
         $folder = $r['chat_id'];
         $filename = $r['filename'];
         return [
             'id'       => (int)$r['id'],
             'folder'   => $folder,
             'filename' => $filename,
+            'sender'   => $r['sender'],
+            'date'     => $r['date_str'],
             'ext'      => strtolower(pathinfo($filename, PATHINFO_EXTENSION)),
             'path'     => rawurlencode($folder) . '/' . rawurlencode($filename),
+            'thumb'    => ($mediaType === 'video') ? getVideoThumbPath($folder, $filename) : null,
         ];
     }, $rows);
 
