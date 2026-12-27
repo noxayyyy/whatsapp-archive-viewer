@@ -77,7 +77,7 @@ function placeholders(int $count): string {
     return implode(',', array_fill(0, $count, '?'));
 }
 
-function getVideoThumbPath(string $folder, string $filename): ?string {
+function getThumbPath(string $folder, string $filename): ?string {
     $thumbFile = sha1($folder . "\0" . $filename) . '.jpg';
     if (is_file(__DIR__ . '/thumbs/' . $thumbFile)) {
         return 'thumbs/' . $thumbFile;
@@ -110,14 +110,14 @@ function formatMessageRow(array $row): array {
         'mediaType'    => $row['media_type'],
         'filename'     => $row['filename'],
         'isMissing'    => (bool)$row['is_missing'],
-        'thumb'        => ($row['media_type'] === 'video' && !$row['is_missing'] && !empty($row['filename']))
-            ? getVideoThumbPath($row['chat_id'], $row['filename'])
+        'thumb'        => (in_array($row['media_type'], ['video', 'image'], true) && !$row['is_missing'] && !empty($row['filename']))
+            ? getThumbPath($row['chat_id'], $row['filename'])
             : null,
         'duration'     => (isset($row['duration_sec']) && $row['duration_sec'] !== null && (float)$row['duration_sec'] > 0)
             ? (float)$row['duration_sec']
             : null,
-        'fileSize'     => ($row['media_type'] === 'doc' && !$row['is_missing'] && !empty($row['filename']))
-            ? getDocFileSize($row['chat_id'], $row['filename'])
+        'fileSize'     => ($row['media_type'] === 'doc' && isset($row['file_size']) && $row['file_size'] !== null)
+            ? (int)$row['file_size']
             : null,
     ];
 }
@@ -476,7 +476,7 @@ function handleMedia(PDO $pdo): void {
     $in = placeholders(count($folders));
     $fetch = $limit + 1;
 
-    $sql = "SELECT id, chat_id, filename, sender, date_str, duration_sec, timestamp, seq
+    $sql = "SELECT id, chat_id, filename, sender, date_str, duration_sec, file_size, timestamp, seq
             FROM messages
             WHERE chat_id IN ($in)
               AND is_media = 1
@@ -504,11 +504,11 @@ function handleMedia(PDO $pdo): void {
             'date'     => $r['date_str'],
             'ext'      => strtolower(pathinfo($filename, PATHINFO_EXTENSION)),
             'path'     => rawurlencode($folder) . '/' . rawurlencode($filename),
-            'thumb'    => ($mediaType === 'video') ? getVideoThumbPath($folder, $filename) : null,
+            'thumb'    => ($mediaType === 'video' || $mediaType === 'image') ? getThumbPath($folder, $filename) : null,
             'duration' => ($r['duration_sec'] !== null && (float)$r['duration_sec'] > 0)
                 ? (float)$r['duration_sec']
                 : null,
-            'fileSize' => ($mediaType === 'doc') ? getDocFileSize($folder, $filename) : null,
+            'fileSize' => ($mediaType === 'doc' && $r['file_size'] !== null) ? (int)$r['file_size'] : null,
         ];
     }, $rows);
 

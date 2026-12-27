@@ -1,14 +1,17 @@
 <?php
 // Unified CLI-only indexer for WhatsApp exports:
-//   1. Parses new/modified _chat.txt files into chronicle.sqlite (+ FTS5)
-//   2. Generates missing video poster thumbnails via ffmpeg -> thumbs/<sha1>.jpg
-//   3. Probes missing audio durations via ffprobe -> messages.duration_sec
+//   1. Parses new/modified _chat.txt files into chronicle.sqlite (+ FTS5 + file_size)
+//   2. Backfills missing file_size values for already-indexed media rows
+//   3. Generates missing video (320px) & image (400px) thumbnails -> thumbs/<sha1>.jpg
+//   4. Probes missing audio durations via ffprobe -> messages.duration_sec
+//   5. Runs SQLite PRAGMA optimize (plus optional checkpoint / VACUUM)
 //
 // Flags:
 //   --force        Force rebuild of chats, thumbnails, and audio durations
 //   --force-chats  Force re-parse of all chats (keeps existing thumbs & durations)
 //   --prune        Remove orphaned thumbnails in thumbs/ not referenced in DB
-//   --skip-thumbs  Skip ffmpeg video thumbnail generation
+//   --vacuum       Run VACUUM and truncate WAL file after indexing
+//   --skip-thumbs  Skip image & video thumbnail generation
 //   --skip-audio   Skip ffprobe audio duration probing
 
 if (PHP_SAPI !== 'cli') {
@@ -29,13 +32,17 @@ $forceAudio  = $force;
 $skipThumbs  = in_array('--skip-thumbs', $argv, true);
 $skipAudio   = in_array('--skip-audio', $argv, true);
 $pruneThumbs = in_array('--prune', $argv, true);
+$doVacuum    = in_array('--vacuum', $argv, true);
 
 const DATE_REGEX = '/^(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*(\d{1,2}:\d{1,2}(?::\d{1,2})?(?:\s*[aApP][mM])?)\s*-\s*(.*?):\s*(.*)$/u';
 const ATTACHMENT_REGEX = '/<attached:\s*([^>]+)>|([^\n\r\t]+?)\s*\(file attached\)/iu';
 
-const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp'];
-const VIDEO_EXTS = ['mp4', 'mov', 'avi', 'mkv'];
-const AUDIO_EXTS = ['opus', 'ogg', 'm4a', 'mp3', 'aac', 'wav', 'weba'];
+const IMAGE_EXTS       = ['jpg', 'jpeg', 'png', 'gif', 'webp'];
+const THUMB_IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'webp']; // Skip .gif to preserve animation
+const VIDEO_EXTS       = ['mp4', 'mov', 'avi', 'mkv'];
+const AUDIO_EXTS       = ['opus', 'ogg', 'm4a', 'mp3', 'aac', 'wav', 'weba'];
+
+const IMAGE_THUMB_MIN_BYTES = 30720; // Skip images smaller than 30 KB
 
 if (!extension_loaded('pdo_sqlite')) {
     fwrite(STDERR, "Error: PHP extension 'pdo_sqlite' is not enabled.\n");
@@ -100,7 +107,8 @@ $pdo->exec("
         media_type TEXT,
         filename TEXT,
         is_missing INTEGER NOT NULL DEFAULT 0,
-        duration_sec REAL
+        duration_sec REAL,
+        file_size INTEGER
     );
 
     CREATE INDEX IF NOT EXISTS idx_messages_chat_order
@@ -113,17 +121,18 @@ $pdo->exec("
         ON messages(chat_id, is_media, is_missing, media_type, timestamp, seq, id);
 ");
 
-// Safe migration for older DBs missing duration_sec
-$hasDurCol = false;
+// Safe migrations for older DBs
+$existingCols = [];
 foreach ($pdo->query('PRAGMA table_info(messages)')->fetchAll() as $col) {
-    if ($col['name'] === 'duration_sec') {
-        $hasDurCol = true;
-        break;
-    }
+    $existingCols[$col['name']] = true;
 }
-if (!$hasDurCol) {
+if (!isset($existingCols['duration_sec'])) {
     $pdo->exec('ALTER TABLE messages ADD COLUMN duration_sec REAL;');
     echo "Added column messages.duration_sec\n";
+}
+if (!isset($existingCols['file_size'])) {
+    $pdo->exec('ALTER TABLE messages ADD COLUMN file_size INTEGER;');
+    echo "Added column messages.file_size\n";
 }
 
 if ($ftsEnabled) {
@@ -182,8 +191,8 @@ $upsertChatStmt = $pdo->prepare("
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ");
 $insertMsgStmt = $pdo->prepare("
-    INSERT INTO messages (chat_id, seq, timestamp, date_str, time_str, sender, text, clean_text, is_media, media_type, filename, is_missing, duration_sec)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO messages (chat_id, seq, timestamp, date_str, time_str, sender, text, clean_text, is_media, media_type, filename, is_missing, duration_sec, file_size)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ");
 
 $removedCount = 0;
@@ -268,7 +277,7 @@ foreach ($foundFolders as $folder) {
         $lastDate   = '';
 
         $flushMsg = function (&$msg) use (
-            $folder, &$seq, &$lastTs, &$lastMsg, &$lastDate,
+            $folder, $fullFolder, &$seq, &$lastTs, &$lastMsg, &$lastDate,
             $exactMap, $lowerMap, $savedDurations, $insertMsgStmt
         ) {
             if ($msg === null) return;
@@ -281,6 +290,7 @@ foreach ($foundFolders as $folder) {
             $filename    = null;
             $isMissing   = 0;
             $durationSec = null;
+            $fileSize    = null;
 
             if (preg_match(ATTACHMENT_REGEX, $text, $am)) {
                 $isMedia = 1;
@@ -301,6 +311,12 @@ foreach ($foundFolders as $folder) {
                 }
 
                 if (!$isMissing) {
+                    $fullMediaPath = $fullFolder . '/' . $filename;
+                    $fs = @filesize($fullMediaPath);
+                    if ($fs !== false) {
+                        $fileSize = (int)$fs;
+                    }
+
                     $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
                     if (in_array($ext, IMAGE_EXTS, true)) {
                         $mediaType = 'image';
@@ -331,6 +347,7 @@ foreach ($foundFolders as $folder) {
                 $filename,
                 $isMissing,
                 $durationSec,
+                $fileSize,
             ]);
 
             $lastTs   = $ts;
@@ -381,6 +398,37 @@ foreach ($foundFolders as $folder) {
     }
 }
 
+// Backfill file_size for any previously indexed media rows missing it
+$missingSizes = $pdo->query("
+    SELECT DISTINCT chat_id, filename
+    FROM messages
+    WHERE is_media = 1
+      AND is_missing = 0
+      AND filename IS NOT NULL
+      AND file_size IS NULL
+")->fetchAll();
+
+if (!empty($missingSizes)) {
+    $updateSizeStmt = $pdo->prepare('UPDATE messages SET file_size = ? WHERE chat_id = ? AND filename = ?');
+    $sizeBackfilled = 0;
+    $pdo->beginTransaction();
+    try {
+        foreach ($missingSizes as $ms) {
+            $path = $baseDir . '/' . $ms['chat_id'] . '/' . $ms['filename'];
+            $fs = @filesize($path);
+            if ($fs !== false) {
+                $updateSizeStmt->execute([(int)$fs, $ms['chat_id'], $ms['filename']]);
+                $sizeBackfilled++;
+            }
+        }
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        fwrite(STDERR, "file_size backfill error: {$e->getMessage()}\n");
+    }
+    echo "Backfilled file_size for {$sizeBackfilled} media files.\n";
+}
+
 echo sprintf(
     "Chats summary — Indexed: %d, Skipped: %d, Removed: %d, FTS5: %s\n\n",
     $indexedCount,
@@ -390,65 +438,108 @@ echo sprintf(
 );
 
 // ============================================================
-// STAGE 2: VIDEO THUMBNAILS (ffmpeg)
+// STAGE 2: VIDEO & IMAGE THUMBNAILS
 // ============================================================
-$thumbGen    = 0;
+$vidThumbGen = 0;
+$imgThumbGen = 0;
 $thumbSkip   = 0;
 $thumbFail   = 0;
 $thumbPruned = 0;
 
 if ($skipThumbs) {
-    echo "=== Stage 2: Video thumbnails (skipped via --skip-thumbs) ===\n\n";
+    echo "=== Stage 2: Thumbnails (skipped via --skip-thumbs) ===\n\n";
 } else {
-    echo "=== Stage 2: Video thumbnails ===\n";
+    echo "=== Stage 2: Video & image thumbnails ===\n";
     $ffmpeg = findBinary('ffmpeg');
-    if ($ffmpeg === null) {
-        fwrite(STDERR, "Warning: ffmpeg not found in PATH — skipping video thumbnails.\n\n");
+    $magick = findImageMagick();
+
+    if ($ffmpeg === null && $magick === null) {
+        fwrite(STDERR, "Warning: Neither ffmpeg nor ImageMagick found — skipping thumbnails.\n\n");
     } elseif (!is_dir($thumbDir) && !mkdir($thumbDir, 0755, true) && !is_dir($thumbDir)) {
-        fwrite(STDERR, "Warning: Could not create {$thumbDir} — skipping video thumbnails.\n\n");
+        fwrite(STDERR, "Warning: Could not create {$thumbDir} — skipping thumbnails.\n\n");
     } else {
-        $videos = $pdo->query("
-            SELECT DISTINCT chat_id, filename
+        $mediaRows = $pdo->query("
+            SELECT DISTINCT chat_id, filename, media_type, file_size
             FROM messages
             WHERE is_media = 1
               AND is_missing = 0
-              AND media_type = 'video'
+              AND media_type IN ('video', 'image')
               AND filename IS NOT NULL
         ")->fetchAll();
 
         $validSet = [];
-        foreach ($videos as $v) {
-            $folder    = $v['chat_id'];
-            $filename  = $v['filename'];
+        foreach ($mediaRows as $row) {
+            $folder    = $row['chat_id'];
+            $filename  = $row['filename'];
+            $type      = $row['media_type'];
             $srcPath   = $baseDir . '/' . $folder . '/' . $filename;
             $thumbName = sha1($folder . "\0" . $filename) . '.jpg';
             $dstPath   = $thumbDir . '/' . $thumbName;
-            $validSet[$thumbName] = true;
 
-            if (!$forceThumbs && is_file($dstPath) && filesize($dstPath) > 0) {
-                $thumbSkip++;
-                continue;
-            }
+            if ($type === 'video') {
+                $validSet[$thumbName] = true;
 
-            if (!is_file($srcPath)) {
-                $thumbFail++;
-                continue;
-            }
+                if (!$forceThumbs && is_file($dstPath) && filesize($dstPath) > 0) {
+                    $thumbSkip++;
+                    continue;
+                }
+                if ($ffmpeg === null || !is_file($srcPath)) {
+                    $thumbFail++;
+                    continue;
+                }
 
-            $ok = extractFrame($ffmpeg, $srcPath, $dstPath, '0.1');
-            if (!$ok) {
-                // Fallback for very short (<0.1s) clips
-                $ok = extractFrame($ffmpeg, $srcPath, $dstPath, '0');
-            }
+                $ok = extractVideoFrame($ffmpeg, $srcPath, $dstPath, '0.1');
+                if (!$ok) {
+                    $ok = extractVideoFrame($ffmpeg, $srcPath, $dstPath, '0');
+                }
 
-            if ($ok) {
-                @chmod($dstPath, 0644);
-                $thumbGen++;
-                echo "Thumb OK: {$folder}/{$filename}\n";
+                if ($ok) {
+                    @chmod($dstPath, 0644);
+                    $vidThumbGen++;
+                    echo "Video thumb OK: {$folder}/{$filename}\n";
+                } else {
+                    if (is_file($dstPath)) @unlink($dstPath);
+                    $thumbFail++;
+                    fwrite(STDERR, "Video thumb FAIL: {$folder}/{$filename}\n");
+                }
             } else {
-                if (is_file($dstPath)) @unlink($dstPath);
-                $thumbFail++;
-                fwrite(STDERR, "Thumb FAIL: {$folder}/{$filename}\n");
+                // Image thumbnail (skip animated GIFs and tiny files)
+                $ext = strtolower(pathinfo($filename, PATHINFO_EXTENSION));
+                if (!in_array($ext, THUMB_IMAGE_EXTS, true)) {
+                    $thumbSkip++;
+                    continue;
+                }
+
+                $srcSize = $row['file_size'] !== null ? (int)$row['file_size'] : (@filesize($srcPath) ?: 0);
+                if ($srcSize > 0 && $srcSize < IMAGE_THUMB_MIN_BYTES) {
+                    $thumbSkip++;
+                    continue;
+                }
+
+                $validSet[$thumbName] = true;
+
+                if (!$forceThumbs && is_file($dstPath) && filesize($dstPath) > 0) {
+                    $thumbSkip++;
+                    continue;
+                }
+                if (!is_file($srcPath)) {
+                    $thumbFail++;
+                    continue;
+                }
+
+                $ok = extractImageThumb($magick, $ffmpeg, $srcPath, $dstPath);
+                if ($ok && $srcSize > 0 && filesize($dstPath) >= $srcSize) {
+                    // Don't keep a thumbnail larger than the original image
+                    @unlink($dstPath);
+                    $thumbSkip++;
+                } elseif ($ok) {
+                    @chmod($dstPath, 0644);
+                    $imgThumbGen++;
+                } else {
+                    if (is_file($dstPath)) @unlink($dstPath);
+                    $thumbFail++;
+                    fwrite(STDERR, "Image thumb FAIL: {$folder}/{$filename}\n");
+                }
             }
         }
 
@@ -463,8 +554,9 @@ if ($skipThumbs) {
         }
 
         echo sprintf(
-            "Thumbs summary — Generated: %d, Skipped: %d, Failed: %d, Pruned: %d\n\n",
-            $thumbGen,
+            "Thumbs summary — Video: %d, Image: %d, Skipped: %d, Failed: %d, Pruned: %d\n\n",
+            $vidThumbGen,
+            $imgThumbGen,
             $thumbSkip,
             $thumbFail,
             $thumbPruned
@@ -540,6 +632,19 @@ if ($skipAudio) {
     }
 }
 
+// ============================================================
+// STAGE 4: SQLITE HOUSEKEEPING
+// ============================================================
+echo "=== Stage 4: SQLite optimize ===\n";
+if ($doVacuum) {
+    echo "Running VACUUM ...\n";
+    $pdo->exec('VACUUM;');
+}
+$pdo->exec('PRAGMA optimize;');
+if ($doVacuum || $removedCount > 0 || $force) {
+    $pdo->exec('PRAGMA wal_checkpoint(TRUNCATE);');
+}
+
 $totalTime = number_format(microtime(true) - $startAll, 2);
 echo "All done in {$totalTime}s.\n";
 
@@ -556,7 +661,24 @@ function findBinary(string $name): ?string {
     return null;
 }
 
-function extractFrame(string $ffmpeg, string $srcPath, string $dstPath, string $seek): bool {
+function findImageMagick(): ?string {
+    $magick = findBinary('magick');
+    if ($magick !== null) {
+        return $magick;
+    }
+    $convert = findBinary('convert');
+    if ($convert !== null) {
+        $out = [];
+        $code = 0;
+        exec(escapeshellarg($convert) . ' -version 2>/dev/null', $out, $code);
+        if ($code === 0 && stripos(implode("\n", $out), 'ImageMagick') !== false) {
+            return $convert;
+        }
+    }
+    return null;
+}
+
+function extractVideoFrame(string $ffmpeg, string $srcPath, string $dstPath, string $seek): bool {
     $cmd = sprintf(
         '%s -loglevel error -y -ss %s -i %s -frames:v 1 -vf %s -q:v 6 %s 2>&1',
         escapeshellarg($ffmpeg),
@@ -571,8 +693,43 @@ function extractFrame(string $ffmpeg, string $srcPath, string $dstPath, string $
     return $code === 0 && is_file($dstPath) && filesize($dstPath) > 0;
 }
 
+function extractImageThumb(?string $magick, ?string $ffmpeg, string $srcPath, string $dstPath): bool {
+    if ($magick !== null) {
+        // [0] avoids multi-frame output on animated WebP; -auto-orient fixes phone EXIF rotation
+        $cmd = sprintf(
+            '%s %s -auto-orient -background %s -flatten -thumbnail %s -strip -quality 82 %s 2>&1',
+            escapeshellarg($magick),
+            escapeshellarg($srcPath . '[0]'),
+            escapeshellarg('#202c33'),
+            escapeshellarg('400x400>'),
+            escapeshellarg($dstPath)
+        );
+        $out = [];
+        $code = 0;
+        exec($cmd, $out, $code);
+        if ($code === 0 && is_file($dstPath) && filesize($dstPath) > 0) {
+            return true;
+        }
+    }
+
+    if ($ffmpeg !== null) {
+        $cmd = sprintf(
+            '%s -loglevel error -y -i %s -frames:v 1 -vf %s -q:v 5 %s 2>&1',
+            escapeshellarg($ffmpeg),
+            escapeshellarg($srcPath),
+            escapeshellarg("scale='min(400,iw)':-2"),
+            escapeshellarg($dstPath)
+        );
+        $out = [];
+        $code = 0;
+        exec($cmd, $out, $code);
+        return $code === 0 && is_file($dstPath) && filesize($dstPath) > 0;
+    }
+
+    return false;
+}
+
 function probeDuration(string $ffprobe, string $srcPath): ?float {
-    // 1. Try container format duration (fastest)
     $cmd = sprintf(
         '%s -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 %s 2>/dev/null',
         escapeshellarg($ffprobe),
@@ -586,7 +743,6 @@ function probeDuration(string $ffprobe, string $srcPath): ?float {
         if ($val > 0) return $val;
     }
 
-    // 2. Fallback to first audio stream duration
     $cmd2 = sprintf(
         '%s -v error -select_streams a:0 -show_entries stream=duration -of default=noprint_wrappers=1:nokey=1 %s 2>/dev/null',
         escapeshellarg($ffprobe),

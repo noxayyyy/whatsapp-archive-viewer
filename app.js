@@ -637,7 +637,7 @@ function setupEventDelegation() {
                 e.stopPropagation();
                 const allImgs = Array.from(msgContainer.querySelectorAll('.media-container img'));
                 const items = allImgs.map(el => ({
-                    src: el.src,
+                src: el.dataset.fullSrc || el.src,
                     filename: el.dataset.filename || '',
                     msgId: el.dataset.msgId ? Number(el.dataset.msgId) : null,
                     showJump: Boolean(el.closest('.search-result-item'))
@@ -712,7 +712,7 @@ function setupEventDelegation() {
             if (img && img.src) {
                 const allImgs = Array.from(drawerContent.querySelectorAll('.grid-item img'));
                 const items = allImgs.map(el => ({
-                    src: el.src,
+                src: el.dataset.fullSrc || el.src,
                     filename: el.dataset.filename || '',
                     msgId: el.dataset.msgId ? Number(el.dataset.msgId) : null,
                     showJump: true
@@ -1324,9 +1324,10 @@ function buildMediaItemsHTML(items, tab) {
         const safeFilename = escapeHTML(item.filename);
 
         if (tab === 'images') {
+            const thumbSrc = item.thumb ? escapeHTML(item.thumb) : safePath;
             html += `<div class="grid-item">
                         <div class="grid-content">
-                            <img src="${safePath}" loading="lazy" data-filename="${safeFilename}" data-msg-id="${item.id}">
+                            <img src="${thumbSrc}" data-full-src="${safePath}" loading="lazy" data-filename="${safeFilename}" data-msg-id="${item.id}">
                         </div>
                         <button type="button" class="item-jump-btn" data-jump-id="${item.id}" title="Go to message" aria-label="Go to message">${JUMP_ICON_SVG}</button>
                      </div>`;
@@ -1785,10 +1786,11 @@ function formatMessageContent(msg, highlightQuery = '') {
     const fullPath = `${encodeURIComponent(msg.folder)}/${encodeURIComponent(msg.filename)}`;
     const safeFilename = escapeHTML(msg.filename);
 
-	if (msg.mediaType === 'image') {
+    if (msg.mediaType === 'image') {
+        const thumbSrc = msg.thumb ? escapeHTML(msg.thumb) : fullPath;
         return `
             <div class="media-container">
-                <img src="${fullPath}" loading="lazy" data-filename="${safeFilename}" data-msg-id="${msg.id}">
+                <img src="${thumbSrc}" data-full-src="${fullPath}" loading="lazy" data-filename="${safeFilename}" data-msg-id="${msg.id}">
             </div>
             ${captionHtml}
         `;
