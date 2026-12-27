@@ -1,5 +1,5 @@
 <?php
-define('EXPECTED_TOKEN', '');
+define('EXPECTED_TOKEN', '0fb9a45d52371ed3304ac2d92511b380');
 if (!isset($_SERVER['HTTP_X_CHRONICLE_TOKEN']) || $_SERVER['HTTP_X_CHRONICLE_TOKEN'] !== EXPECTED_TOKEN) {
     http_response_code(403);
     echo json_encode(["error" => "Forbidden"]);

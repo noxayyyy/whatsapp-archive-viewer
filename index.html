@@ -16,22 +16,22 @@
     <meta name="theme-color" content="#1a1b26" />
 
     <meta property="og:type" content="website" />
-    <meta property="og:url" content="https://your-deployment-url.com" />
-    <meta property="og:title" content="WhatsApp Archive Viewer — Local & Private" />
+    <meta property="og:url" content="https://nox-server.tail308823.ts.net:8000" />
+    <meta property="og:title" content="WhatsApp Archive Viewer" />
     <meta property="og:description"
         content="Render WhatsApp export archives as a searchable dark-mode chat UI. No uploads. No dependencies. Runs entirely in the browser from local files." />
-    <meta property="og:image" content="https://your-deployment-url.com/og-image.png" />
+    <meta property="og:image" content="https://nox-server.tail308823.ts.net:8000/og-image.png" />
     <meta property="og:site_name" content="your-site-name" />
 
     <meta property="twitter:card" content="summary_large_image" />
-    <meta property="twitter:url" content="https://your-deployment-url.com" />
+    <meta property="twitter:url" content="https://nox-server.tail308823.ts.net:8000" />
     <meta property="twitter:title" content="WhatsApp Archive Viewer — Local & Private" />
     <meta property="twitter:description"
         content="Browse your WhatsApp export history locally. Searchable, dark-mode UI. No uploads, no dependencies." />
-    <meta property="twitter:image" content="https://your-deployment-url.com/og-image.png" />
+    <meta property="twitter:image" content="https://nox-server.tail308823.ts.net:8000/og-image.png" />
 
-    <link rel="icon" type="image/png" href="https://your-deployment-url.com/favicon.png" />
-    <link rel="apple-touch-icon" href="https://your-deployment-url.com/favicon.png" />
+    <link rel="icon" type="image/png" href="https://nox-server.tail308823.ts.net:8000/favicon.png" />
+    <link rel="apple-touch-icon" href="https://nox-server.tail308823.ts.net:8000/favicon.png" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="WA Viewer" />
@@ -140,15 +140,7 @@
 
     <script>
         document.addEventListener('DOMContentLoaded', () => {
-            const originalLoadChat = window.loadChat;
-            if (typeof originalLoadChat === 'function') {
-                window.loadChat = function (id) {
-                    originalLoadChat(id);
-                    document.getElementById('chatArea').classList.add('active');
-                    document.getElementById('mediaDrawer').classList.remove('active');
-                };
-            }
-
+            // Close context menus when tapping outside
             document.addEventListener('click', (e) => {
                 if (!e.target.closest('.video-menu-btn') && !e.target.closest('.ctx-menu')) {
                     document.querySelectorAll('.ctx-menu').forEach(el => el.style.display = 'none');
@@ -156,29 +148,13 @@
             });
         });
 
-        function closeMobileChat() {
-            document.getElementById('chatArea').classList.remove('active');
-            document.getElementById('msgSearch').value = '';
-            if (window.resetSearchState) window.resetSearchState();
-        }
-
-        function toggleDrawer() {
-            const drawer = document.getElementById('mediaDrawer');
-            if (drawer.classList.contains('active')) {
-                drawer.classList.remove('active');
-            } else {
-                drawer.classList.add('active');
-            }
-        }
-
         window.addEventListener('resize', () => {
             const drawer = document.getElementById('mediaDrawer');
-            if (window.innerWidth > 768) {
+            if (window.innerWidth > 768 && drawer) {
                 drawer.classList.remove('active');
                 drawer.style.display = '';
             }
         });
     </script>
 </body>
-
 </html>

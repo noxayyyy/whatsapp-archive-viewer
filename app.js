@@ -1,7 +1,9 @@
-
 import { SCAN_TOKEN, MY_NAME } from './config.js';
-const DATE_REGEX = /\[(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*(\d{1,2}:\d{1,2}(?::\d{1,2})?)\]\s*(.*?):\s*(.*)/;
-const ATTACHMENT_REGEX = /<attached: (.*?)>/;
+
+const DATE_REGEX = /(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*(\d{1,2}:\d{1,2}(?::\d{1,2})?(?:\s*[aApP][mM])?)\s*-\s*(.*?):\s*(.*)/;
+// Matches BOTH iOS (<attached: file>) AND Android (file (file attached))
+const ATTACHMENT_REGEX = /<attached:\s*([^>]+)>|([^\n\r\t]+?)\s*\(file attached\)/i;
+
 const MSG_CHUNK_SIZE = 50;
 const MEDIA_CHUNK_SIZE = 30;
 const MAX_DOM_MSGS = 200;
@@ -29,16 +31,44 @@ const getSafeId = (str) => {
     return btoa(binString).replace(/[^a-zA-Z0-9]/g, '');
 };
 
+// --- MOBILE NAVIGATION HELPERS ---
+window.closeMobileChat = () => {
+    const chatArea = document.getElementById('chatArea');
+    if (chatArea) chatArea.classList.remove('active');
+    const drawer = document.getElementById('mediaDrawer');
+    if (drawer) drawer.classList.remove('active');
+    const searchBox = document.getElementById('msgSearch');
+    if (searchBox) searchBox.value = '';
+    renderState.isSearching = false;
+};
+
+window.toggleDrawer = () => {
+    const drawer = document.getElementById('mediaDrawer');
+    if (!drawer) return;
+    const isOpening = !drawer.classList.contains('active');
+    drawer.classList.toggle('active');
+    if (isOpening) {
+        renderMediaDrawer(true);
+    }
+};
+
 document.addEventListener('DOMContentLoaded', () => {
     initApp();
 
-    document.getElementById('contactSearch').addEventListener('input', (e) => filterContacts(e.target.value));
+    const contactSearch = document.getElementById('contactSearch');
+    if (contactSearch) {
+        contactSearch.value = '';
+        contactSearch.addEventListener('input', (e) => filterContacts(e.target.value));
+    }
 
     let timeout = null;
-    document.getElementById('msgSearch').addEventListener('input', (e) => {
-        clearTimeout(timeout);
-        timeout = setTimeout(() => handleSearch(e.target.value), 300);
-    });
+    const msgSearch = document.getElementById('msgSearch');
+    if (msgSearch) {
+        msgSearch.addEventListener('input', (e) => {
+            clearTimeout(timeout);
+            timeout = setTimeout(() => handleSearch(e.target.value), 300);
+        });
+    }
 
     document.getElementById('messageContainer').addEventListener('scroll', handleMessageScroll);
     document.getElementById('drawerContent').addEventListener('scroll', handleMediaScroll);
@@ -56,36 +86,46 @@ async function initApp() {
 
         const promises = chatFolders.map(async (chatObj) => {
             const folderName = chatObj.id;
-            const fileInventory = chatObj.files;
+            const fileInventory = chatObj.files || [];
 
             const safeFolder = encodeURIComponent(folderName);
-            const txtRes = await fetch(`${safeFolder}/_chat.txt`, {
-                headers: {
-                    'X-Chronicle-Token': SCAN_TOKEN
-                }
-            });
-            if (txtRes.ok) {
-                const text = await txtRes.text();
-                const parsed = parseChat(text, folderName, fileInventory);
+            try {
+                const txtRes = await fetch(`${safeFolder}/_chat.txt`, {
+                    headers: {
+                        'X-Chronicle-Token': SCAN_TOKEN
+                    }
+                });
+                if (txtRes.ok) {
+                    const text = await txtRes.text();
+                    const parsed = parseChat(text, folderName, fileInventory);
 
-                let timestamp = 0;
-                let lastMsg = '';
-                let lastDate = '';
-                if (parsed.messages.length > 0) {
-                    const msg = parsed.messages[parsed.messages.length - 1];
-                    timestamp = parseDateString(msg.date, msg.time);
-                    lastMsg = msg.text;
-                    lastDate = msg.date;
-                }
+                    let timestamp = 0;
+                    let lastMsg = '';
+                    let lastDate = '';
+                    if (parsed.messages.length > 0) {
+                        const msg = parsed.messages[parsed.messages.length - 1];
+                        timestamp = parseDateString(msg.date, msg.time);
+                        lastMsg = msg.text;
+                        lastDate = msg.date;
+                    }
 
-                return {
-                    id: folderName,
-                    timestamp: timestamp,
-                    lastMsg: lastMsg,
-                    lastDate: lastDate
-                };
+                    return {
+                        id: folderName,
+                        timestamp: timestamp,
+                        lastMsg: lastMsg,
+                        lastDate: lastDate
+                    };
+                }
+            } catch (e) {
+                console.warn(`Could not preload ${folderName}:`, e);
             }
-            return null;
+
+            return {
+                id: folderName,
+                timestamp: 0,
+                lastMsg: '',
+                lastDate: ''
+            };
         });
 
         const results = await Promise.allSettled(promises);
@@ -145,15 +185,13 @@ async function initApp() {
         globalSidebarEntries = [];
 
         standalones.forEach(chatObj => {
-            const stats = globalFolderStats[chatObj.id];
-            if (stats) {
-                globalSidebarEntries.push({
-                    type: 'standalone',
-                    id: chatObj.id,
-                    timestamp: stats.timestamp,
-                    lastMsg: stats.lastMsg
-                });
-            }
+            const stats = globalFolderStats[chatObj.id] || { timestamp: 0, lastMsg: '', lastDate: '' };
+            globalSidebarEntries.push({
+                type: 'standalone',
+                id: chatObj.id,
+                timestamp: stats.timestamp,
+                lastMsg: stats.lastMsg
+            });
         });
 
         for (const baseName in globalValidGroups) {
@@ -180,11 +218,18 @@ async function initApp() {
         renderSidebar(globalSidebarEntries);
 
     } catch (err) {
+        console.error("Initialization error:", err);
     }
 }
 
 async function loadChat(folderID) {
     currentChatID = folderID;
+
+    // Slide chat into view on mobile
+    const chatArea = document.getElementById('chatArea');
+    if (chatArea) chatArea.classList.add('active');
+    const drawer = document.getElementById('mediaDrawer');
+    if (drawer) drawer.classList.remove('active');
 
     if (!allChats[folderID]) {
         const container = document.getElementById('messageContainer');
@@ -201,7 +246,7 @@ async function loadChat(folderID) {
         });
         if (txtRes.ok) {
             const text = await txtRes.text();
-            allChats[folderID] = parseChat(text, folderID, chatObj.files);
+            allChats[folderID] = parseChat(text, folderID, chatObj.files || []);
         } else {
             container.innerHTML = '<div class="loading-indicator">Failed to load chat.</div>';
             return;
@@ -232,7 +277,7 @@ async function loadChat(folderID) {
     currentTab = 'images';
     const tabs = document.querySelectorAll('.tab');
     tabs.forEach(t => t.classList.remove('active'));
-    if(tabs.length > 0) tabs[0].classList.add('active');
+    if (tabs.length > 0) tabs[0].classList.add('active');
 
     const totalMsgs = data.messages.length;
     renderState.msgEndIndex = totalMsgs;
@@ -254,6 +299,11 @@ async function loadMergedChat(baseName) {
     const foldersList = globalValidGroups[baseName];
     currentChatID = baseName;
 
+    const chatArea = document.getElementById('chatArea');
+    if (chatArea) chatArea.classList.add('active');
+    const drawer = document.getElementById('mediaDrawer');
+    if (drawer) drawer.classList.remove('active');
+
     if (!allChats[baseName]) {
         const container = document.getElementById('messageContainer');
         container.innerHTML = '<div class="loading-indicator">Merging chats...</div>';
@@ -268,7 +318,7 @@ async function loadMergedChat(baseName) {
             });
             if (txtRes.ok) {
                 const text = await txtRes.text();
-                const parsed = parseChat(text, f.id, f.files);
+                const parsed = parseChat(text, f.id, f.files || []);
                 parsed.messages.forEach(m => m.sourceFolder = f.id);
                 mergedMessages = mergedMessages.concat(parsed.messages);
                 mergedMedia.images = mergedMedia.images.concat(parsed.media.images);
@@ -327,7 +377,7 @@ async function loadMergedChat(baseName) {
     currentTab = 'images';
     const tabs = document.querySelectorAll('.tab');
     tabs.forEach(t => t.classList.remove('active'));
-    if(tabs.length > 0) tabs[0].classList.add('active');
+    if (tabs.length > 0) tabs[0].classList.add('active');
 
     const totalMsgs = data.messages.length;
     renderState.msgEndIndex = totalMsgs;
@@ -352,7 +402,7 @@ window.jumpToLatest = () => {
     } else {
         loadChat(currentChatID);
     }
-}
+};
 
 window.jumpToMessage = (index) => {
     if (!currentChatID) return;
@@ -526,9 +576,10 @@ function handleMediaScroll() {
 }
 
 function renderMediaDrawer(reset = false) {
-    if (!currentChatID) return;
+    if (!currentChatID || !allChats[currentChatID]) return;
     const media = allChats[currentChatID].media;
     const container = document.getElementById('drawerContent');
+    if (!container) return;
 
     if (reset) {
         container.innerHTML = '';
@@ -548,13 +599,20 @@ function renderMediaDrawer(reset = false) {
     else if (currentTab === 'videos') targetArray = media.videos;
     else targetArray = media.docs;
 
-    if (start >= targetArray.length) return;
+    console.log(`[Chronicle] Drawing tab '${currentTab}': ${targetArray.length} items total, rendering index ${start} to ${end}`);
+
+    if (start >= targetArray.length) {
+        if (targetArray.length === 0 && reset) {
+            container.innerHTML = `<div style="padding:40px 16px; text-align:center; color:var(--text-secondary); width:100%; grid-column:1/-1;">No ${currentTab} found in this chat</div>`;
+        }
+        return;
+    }
 
     const chunk = targetArray.slice(start, end);
     let html = '';
 
     chunk.forEach(item => {
-        if(item.isMissing) return;
+        if (item.isMissing) return;
 
         const safeId = getSafeId(item.filename);
 
@@ -596,10 +654,10 @@ window.playPreview = (id) => {
 
     if (video.paused) {
         document.querySelectorAll('video').forEach(v => {
-            if(v !== video) {
+            if (v !== video) {
                 v.pause();
                 v.currentTime = 0;
-                if(v.nextElementSibling) v.nextElementSibling.style.display = 'flex';
+                if (v.nextElementSibling) v.nextElementSibling.style.display = 'flex';
             }
         });
 
@@ -626,7 +684,7 @@ window.toggleMenu = (event, id) => {
     const targetMenu = document.getElementById(`menu-${id}`);
 
     allMenus.forEach(m => {
-        if(m !== targetMenu) m.style.display = 'none';
+        if (m !== targetMenu) m.style.display = 'none';
     });
 
     if (targetMenu.style.display === 'none') {
@@ -666,7 +724,7 @@ window.downloadFile = (path, name) => {
 window.switchTab = (el, tab) => {
     currentTab = tab;
     document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-    el.classList.add('active');
+    if (el) el.classList.add('active');
     renderMediaDrawer(true);
 };
 
@@ -730,7 +788,7 @@ function handleSearch(query) {
     matches.forEach(msg => {
         const isMe = msg.sender.includes(MY_NAME);
         const escapedQuery = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const regex = new RegExp(`(${escapedQuery})`, 'gi');
+        const regex = new RegExp(`(${escapedQuery})(?![^<>]*>)(?![^&;]*;)`, 'gi');
         let content = formatMessageContent(msg);
 
         if (!msg.isMedia) {
@@ -832,25 +890,27 @@ function parseChat(rawText, folderName, fileInventory) {
 
         if (match) {
             if (currentMsg) {
-                currentMsg.originalIndex = globalIndex++;
                 messages.push(currentMsg);
             }
             const [_, date, time, sender, content] = match;
             currentMsg = {
                 date, time, sender: sender.trim(), text: content.trim(), folder: folderName, sourceFolder: folderName, isMedia: false
             };
-            checkForMedia(currentMsg, media, fileInventory);
         } else {
             if (currentMsg) {
                 currentMsg.text += '\n' + line.trim();
-                checkForMedia(currentMsg, media, fileInventory);
             }
         }
     });
     if (currentMsg) {
-        currentMsg.originalIndex = globalIndex++;
         messages.push(currentMsg);
     }
+
+    messages.forEach(msg => {
+        msg.originalIndex = globalIndex++;
+        checkForMedia(msg, media, fileInventory);
+    });
+
     return { messages, media };
 }
 
@@ -858,10 +918,26 @@ function checkForMedia(msg, mediaStore, fileInventory) {
     const attachMatch = msg.text.match(ATTACHMENT_REGEX);
     if (attachMatch) {
         msg.isMedia = true;
-        msg.filename = attachMatch[1].trim();
+
+        // Extracts filename from either <attached: file> (group 1) or file (file attached) (group 2)
+        let filename = (attachMatch[1] || attachMatch[2] || '').trim();
+        // Remove directional marks if present
+        filename = filename.replace(/[\u200B-\u200F\u202A-\u202E]/g, '').trim();
+
+        msg.filename = filename;
         msg.cleanText = msg.text.replace(attachMatch[0], '').trim();
 
-        if (!fileInventory.includes(msg.filename)) {
+        // Exact match first, fallback to case-insensitive
+        let found = fileInventory.includes(msg.filename);
+        if (!found && Array.isArray(fileInventory)) {
+            const lowerMatch = fileInventory.find(f => f.toLowerCase() === msg.filename.toLowerCase());
+            if (lowerMatch) {
+                msg.filename = lowerMatch;
+                found = true;
+            }
+        }
+
+        if (!found) {
             msg.isMissing = true;
             return;
         }
@@ -888,27 +964,41 @@ function parseDateString(dateStr, timeStr) {
     if (!dateStr) return 0;
     const parts = dateStr.split('/');
     if (parts.length < 3) return 0;
-    const day = parseInt(parts[0]);
-    const month = parseInt(parts[1]) - 1;
-    let year = parseInt(parts[2]);
+
+    const day = parseInt(parts[0], 10);
+    const month = parseInt(parts[1], 10) - 1;
+    let year = parseInt(parts[2], 10);
     if (year < 100) year += 2000;
-    const timeParts = timeStr.split(':');
-    const hour = parseInt(timeParts[0]);
-    const min = parseInt(timeParts[1] || 0);
-    const sec = parseInt(timeParts[2] || 0);
+
+    const cleanTime = timeStr.replace(/[^\d:]/g, '');
+    const timeParts = cleanTime.split(':');
+    let hour = parseInt(timeParts[0], 10);
+    const min = parseInt(timeParts[1] || 0, 10);
+    const sec = parseInt(timeParts[2] || 0, 10);
+
+    const isPM = /pm/i.test(timeStr);
+    const isAM = /am/i.test(timeStr);
+    if (isPM && hour < 12) {
+        hour += 12;
+    } else if (isAM && hour === 12) {
+        hour = 0;
+    }
+
     return new Date(year, month, day, hour, min, sec).getTime();
 }
 
 function renderSidebar(entries) {
     const listContainer = document.getElementById('chatList');
+    if (!listContainer) return;
     listContainer.innerHTML = '';
+
     entries.forEach(entry => {
         if (entry.type === 'standalone') {
             const div = document.createElement('div');
             div.className = 'chat-item';
             div.id = `chat-item-${getSafeId(entry.id)}`;
             div.onclick = () => loadChat(entry.id);
-            let preview = entry.lastMsg;
+            let preview = entry.lastMsg || '';
             if (preview.length > 50) preview = preview.substring(0, 50) + '...';
             const stats = globalFolderStats[entry.id];
             const dateStr = stats ? stats.lastDate : '';
@@ -934,7 +1024,7 @@ function renderSidebar(entries) {
                 };
             }
 
-            let preview = entry.lastMsg;
+            let preview = entry.lastMsg || '';
             if (preview.length > 50) preview = preview.substring(0, 50) + '...';
 
             const btnHtml = `<button class="merge-toggle ${isMerged ? 'on' : 'off'}" onclick="window.toggleMerge(event, '${escapeHTML(entry.id)}')">${isMerged ? 'Merged' : 'Merge'}</button>`;
@@ -954,20 +1044,18 @@ function renderSidebar(entries) {
                 const siblingsContainer = document.createElement('div');
                 siblingsContainer.className = 'group-siblings';
                 entry.folders.forEach(f => {
-                    const stats = globalFolderStats[f.id];
-                    if (stats) {
-                        const siblingDiv = document.createElement('div');
-                        siblingDiv.className = 'chat-item sibling-item';
-                        siblingDiv.id = `chat-item-${getSafeId(f.id)}`;
-                        siblingDiv.onclick = () => loadChat(f.id);
-                        let sibPreview = stats.lastMsg;
-                        if (sibPreview.length > 50) sibPreview = sibPreview.substring(0, 50) + '...';
-                        siblingDiv.innerHTML = `
-                            <div class="chat-info"><h4>${escapeHTML(f.id)}</h4><p>${escapeHTML(sibPreview)}</p></div>
-                            <div style="font-size:11px; color:#666;">${escapeHTML(stats.lastDate)}</div>
-                        `;
-                        siblingsContainer.appendChild(siblingDiv);
-                    }
+                    const stats = globalFolderStats[f.id] || { timestamp: 0, lastMsg: '', lastDate: '' };
+                    const siblingDiv = document.createElement('div');
+                    siblingDiv.className = 'chat-item sibling-item';
+                    siblingDiv.id = `chat-item-${getSafeId(f.id)}`;
+                    siblingDiv.onclick = () => loadChat(f.id);
+                    let sibPreview = stats.lastMsg || '';
+                    if (sibPreview.length > 50) sibPreview = sibPreview.substring(0, 50) + '...';
+                    siblingDiv.innerHTML = `
+                        <div class="chat-info"><h4>${escapeHTML(f.id)}</h4><p>${escapeHTML(sibPreview)}</p></div>
+                        <div style="font-size:11px; color:#666;">${escapeHTML(stats.lastDate)}</div>
+                    `;
+                    siblingsContainer.appendChild(siblingDiv);
                 });
                 groupContainer.appendChild(siblingsContainer);
             }
