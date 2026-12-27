@@ -10,6 +10,5 @@ desktop.ini
 .env
 
 # WhatsApp export folders — personal chat data, never commit
-# Add each folder name individually below this line.
-Fimi Export/
+*Export/
 *.sqlite*
