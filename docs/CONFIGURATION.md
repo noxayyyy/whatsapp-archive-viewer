@@ -1,48 +1,26 @@
 # Configuration Reference
 
-This document covers every configurable value in the WhatsApp Archive Viewer, token generation, and the steps required for local and hosted deployment.
+This document covers `.env` configuration, indexer flags, self-hosted fonts, Linux file permissions, PHP-FPM, and Caddy (HTTP/2 & HTTP/3) deployment.
 
 ---
 
-## `config.js`
+## `.env` and `config.php`
 
-This file is the sole user-editable configuration file on the client side. It exports two constants consumed by `app.js`.
+All user configuration lives in a `.env` file placed in the app root alongside `config.php`.
 
-```javascript
-export const MY_NAME = "Your Name";
-export const SCAN_TOKEN = 'your-generated-token';
+```dotenv
+MY_NAME="Your WhatsApp Name"
+SCAN_TOKEN="your-generated-token"
 ```
 
-| Constant | Type | Description |
-|---|---|---|
-| `MY_NAME` | `string` | The display name as it appears in `_chat.txt` for outgoing messages. Must be an exact character-for-character match, including capitalisation and spaces. |
-| `SCAN_TOKEN` | `string` | The authentication token sent as the `X-Chronicle-Token` HTTP header on every `fetch()` call to `scan.php` and every `_chat.txt` request. Must match `EXPECTED_TOKEN` in `scan.php`. |
+| Key | Description |
+|---|---|
+| `MY_NAME` | Exact display name as it appears in `_chat.txt` for outgoing messages. `app.js` checks `msg.sender.includes(MY_NAME)` to align outgoing bubbles right. |
+| `SCAN_TOKEN` | Shared token checked by `api.php` via the `X-Chronicle-Token` header (`hash_equals()`). Also falls back to `TOKEN` if `SCAN_TOKEN` is unset. |
 
-**How `MY_NAME` is used.** The parser checks `msg.sender.includes(MY_NAME)` on every message. Messages where this evaluates to `true` are rendered as outgoing bubbles (right-aligned, distinct colour). All others are rendered as incoming. If `MY_NAME` is wrong or empty, all messages will appear as incoming.
+If either value is missing in `.env`, `config.php` falls back to real OS environment variables via `getenv()`. If `SCAN_TOKEN` is empty, `api.php` rejects all requests with HTTP `403`.
 
-**Repository default.** `config.js` ships with `MY_NAME = "John Doe"` and `SCAN_TOKEN = ''`. These are safe, anonymous defaults. Set both fields before use.
-
----
-
-## `scan.php`
-
-The server-side authentication constant is defined on line 2:
-
-```php
-define('EXPECTED_TOKEN', 'your-generated-token');
-```
-
-| Constant | Type | Description |
-|---|---|---|
-| `EXPECTED_TOKEN` | `string` | Compared against the `X-Chronicle-Token` header on every incoming request. Requests with a missing or mismatched header receive HTTP 403. |
-
-**Repository default.** `scan.php` ships with `define('EXPECTED_TOKEN', '')`. An empty token will cause all requests to fail because `scan.php` evaluates an empty `EXPECTED_TOKEN` against an empty header and returns 403. Set it to a non-empty value matching `SCAN_TOKEN` in `config.js`.
-
----
-
-## Token Generation
-
-The token is a shared secret. Any sufficiently random string works. The following commands produce a 32-character hex string (128 bits of entropy):
+### Token Generation
 
 ```bash
 # Linux / macOS
@@ -54,100 +32,214 @@ openssl rand -hex 16
 $b = New-Object byte[] 16; [System.Security.Cryptography.RNGCryptoServiceProvider]::Create().GetBytes($b); [System.BitConverter]::ToString($b).Replace('-','').ToLower()
 ```
 
-**Minimum recommended length:** 32 hexadecimal characters (128-bit). Shorter tokens are functional but offer reduced protection against brute-force guessing on publicly hosted deployments.
+---
+
+## Performance Constants (`app.js`)
+
+| Constant | Default | Description |
+|---|---|---|
+| `MSG_CHUNK_SIZE` | `50` | Messages fetched per scroll page / `around` jump window. |
+| `MAX_DOM_MSGS` | `200` | Maximum `.msg` nodes kept in the live DOM before pruning. |
+| `MEDIA_CHUNK_SIZES.images` | `30` | Drawer image items per API page. |
+| `MEDIA_CHUNK_SIZES.videos` | `12` | Drawer video items per API page. |
+| `MEDIA_CHUNK_SIZES.audio` | `20` | Drawer audio items per API page. |
+| `MEDIA_CHUNK_SIZES.docs` | `30` | Drawer file items per API page. |
+| `MAX_CHAT_CACHE` | `20` | LRU cache limit for recent chats' latest message page. |
+| `MAX_MEDIA_CACHE` | `40` | LRU cache limit for loaded `chat::tab` drawer lists. |
+| `VOICE_SPEEDS` | `[1, 1.5, 2]` | Playback speed cycle for the voice message player. |
 
 ---
 
-## Performance Constants
+## Indexer Constants & Flags (`index_chats.php`)
 
-These constants are defined in `app.js` (lines 5-7) and are not intended to be user-configurable without understanding the trade-offs. They govern the virtual DOM windowing system.
+Constants near the top of `index_chats.php`:
 
-```javascript
-const MSG_CHUNK_SIZE = 50;
-const MEDIA_CHUNK_SIZE = 30;
-const MAX_DOM_MSGS = 200;
-```
+| Constant | Default | Description |
+|---|---|---|
+| `IMAGE_EXTS` | `jpg, jpeg, png, gif, webp` | Extensions classified as `image`. |
+| `THUMB_IMAGE_EXTS` | `jpg, jpeg, png` | Image extensions for which `.jpg` thumbnails are generated (`.gif` & `.webp` skipped to preserve animation/transparency). |
+| `VIDEO_EXTS` | `mp4, mov, avi, mkv` | Extensions classified as `video` (320px poster thumb via `ffmpeg`). |
+| `AUDIO_EXTS` | `opus, ogg, m4a, mp3, aac, wav, weba` | Extensions classified as `audio` (duration probed via `ffprobe`; `.amr` stays `doc`). |
+| `IMAGE_THUMB_MIN_BYTES` | `30720` (30 KB) | Images smaller than this skip thumbnail generation. |
 
-| Constant | Default | Effect of increasing | Effect of decreasing |
-|---|---|---|---|
-| `MSG_CHUNK_SIZE` | 50 | More messages loaded per scroll event. Slower per scroll trigger, fewer triggers overall. | Faster per scroll trigger, more frequent DOM updates. |
-| `MAX_DOM_MSGS` | 200 | More nodes in the DOM simultaneously. Higher memory use, smoother rendering. | Lower memory use, more frequent pruning. |
-| `MEDIA_CHUNK_SIZE` | 30 | More media items per drawer scroll. | Fewer items per scroll trigger in the media drawer. |
-
-These values are calibrated for archives up to 500,000 messages on typical consumer hardware. Adjust only after performance profiling on a real large archive.
-
----
-
-## Local Deployment
-
-For local use, the PHP built-in server is the simplest option:
+Common runs:
 
 ```bash
-cd /path/to/whatsapp-archive-viewer
-php -S localhost:8000
+php index_chats.php                  # Incremental (recommended after adding exports)
+php index_chats.php --force          # Full rebuild (chats + thumbs + durations)
+php index_chats.php --force-chats    # Re-parse chats only (keeps thumbs & durations)
+php index_chats.php --prune          # Remove orphaned files in thumbs/
+php index_chats.php --vacuum         # Run VACUUM and truncate WAL file
+php index_chats.php --skip-thumbs    # Skip thumbnail generation
+php index_chats.php --skip-audio     # Skip ffprobe audio duration probing
 ```
 
-Open `http://localhost:8000` in any modern browser.
-
-**Prerequisites:** PHP 8.0 or later must be installed and accessible on the system `PATH`. Verify with `php --version`.
+Always run `index_chats.php` as your **normal user** (not `sudo`) so newly generated files retain the right ownership for PHP-FPM and Caddy.
 
 ---
 
-## Hosted Deployment
+## Self-Hosted Fonts
 
-To deploy on any PHP-enabled shared hosting provider or VPS:
+To avoid external requests to Google Fonts, place Latin `.woff2` files in `fonts/`:
 
-**Files to upload (exactly these six):**
-- `app.js`
-- `config.js`
-- `index.html`
-- `robots.txt`
-- `scan.php`
-- `style.css`
+- **Inter:** `400`, `500`, `600`, `700`, `400 italic`, `700 italic`
+- **JetBrains Mono:** `400`
 
-**Do not upload:**
-- `docs/` (optional; no runtime dependency)
-- `README.md`, `SECURITY.md`, `LICENSE` (optional; no runtime dependency)
-- Any WhatsApp export folders containing personal chat data, unless the deployment is intentionally private and access-controlled via the token.
-
-**Pre-upload checklist:**
-
-1. Set `SCAN_TOKEN` in `config.js` to the live token value.
-2. Set `EXPECTED_TOKEN` in `scan.php` to the same live token value.
-3. Set `MY_NAME` in `config.js` to the correct display name.
-4. Set the seven metadata fields in `index.html` to live values:
-   - `og:url`
-   - `og:image`
-   - `og:site_name`
-   - `twitter:url`
-   - `twitter:image`
-   - `link rel="icon"`
-   - `link rel="apple-touch-icon"`
-
-**Post-upload revert (local files only):**
-
-After confirming the deployment is live, revert all three files to their anonymous defaults in the local repository:
-
-- `config.js`: `MY_NAME = "John Doe"`, `SCAN_TOKEN = ''`
-- `scan.php`: `EXPECTED_TOKEN = ''`
-- `index.html`: all seven fields to placeholder values
-
-This ensures no live credentials or personal data are committed to version control.
+Match the filenames in the `@font-face` rules at the top of `style.css`, set readable permissions (`chmod 755 fonts && chmod 644 fonts/*.woff2`), and remove any external Google Fonts `<link>` tags from `index.html`.
 
 ---
 
-## `.gitignore` Reference
+## Permissions (PHP-FPM + Caddy)
 
-The included `.gitignore` excludes OS-generated metadata files:
+Because SQLite runs in WAL mode, the PHP-FPM user (`www-data` on Debian/Ubuntu) needs **write** access to `chronicle.sqlite*` and the directory containing it (for `-wal` / `-shm` files).
 
-| Pattern | Reason |
-|---|---|
-| `*.DS_Store`, `Thumbs.db`, `desktop.ini` | OS-generated metadata files. |
+```bash
+APP_DIR="/path/to/your/app"
 
-WhatsApp export folders are not listed in `.gitignore` by default because their names are user-defined. Add each folder name manually to prevent committing personal chat data:
+# Keep your user as owner; set group to www-data for SQLite WAL writes
+sudo chown -R "$USER":www-data "$APP_DIR"
+
+# Directories readable/browsable; files readable
+sudo find "$APP_DIR" -type d -exec chmod 755 {} +
+sudo find "$APP_DIR" -type f -exec chmod 644 {} +
+
+# Allow PHP-FPM group write for SQLite WAL/SHM management
+sudo chmod 775 "$APP_DIR"
+sudo chmod g+s "$APP_DIR"
+sudo chmod 664 "$APP_DIR"/chronicle.sqlite*
+
+# Optional: restrict .env from unrelated local users
+sudo chmod 640 "$APP_DIR/.env"
+```
+
+If `$APP_DIR` lives inside a home directory with `700` permissions, allow traverse-only access on the parent (`sudo chmod o+x /home/"$USER"`).
+
+---
+
+## Production Deployment: Caddy v2 + PHP-FPM
+
+### 1. Install and enable PHP-FPM
+
+```bash
+# Debian / Ubuntu example
+sudo apt update && sudo apt install php-fpm php-sqlite3 ffmpeg
+ls /run/php/   # note the exact .sock filename (e.g., php8.4-fpm.sock)
+sudo systemctl enable --now php8.4-fpm
+```
+
+### 2. Caddyfile
+
+Example site block (replace domain, port, TLS vars, `root *`, and socket path):
+
+```caddyfile
+your-domain.example:8000 {
+    # Optional: bind to a private interface such as Tailscale
+    bind {$TS_IP}
+    tls {$TS_CERT} {$TS_KEY}
+
+    root * /path/to/your/app
+
+    # Compress text responses (HTML, JS, CSS, JSON from api.php)
+    # Caddy automatically skips binary media and HTTP Range requests.
+    encode zstd gzip
+
+    # Baseline security headers
+    header {
+        -Server
+        -X-Powered-By
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+    }
+
+    # Correct audio MIME types for browser playback & scrubbing
+    # Caddy's file_server supports Accept-Ranges: bytes & HTTP 206 natively.
+    @opus path_regexp opus (?i)\.opus$
+    header @opus >Content-Type "audio/ogg"
+
+    @ogg path_regexp ogg (?i)\.ogg$
+    header @ogg >Content-Type "audio/ogg"
+
+    @m4a path_regexp m4a (?i)\.m4a$
+    header @m4a >Content-Type "audio/mp4"
+
+    # Caching rules
+    @media path_regexp media (?i)\.(jpe?g|png|gif|webp|mp4|mov|avi|mkv|opus|ogg|m4a|mp3|aac|wav|pdf|woff2)$
+    header @media Cache-Control "private, max-age=2592000, immutable"
+
+    @app_assets path / /index.html /app.js /style.css
+    header @app_assets Cache-Control "private, no-cache"
+
+    @api path /api.php /config.php
+    header @api Cache-Control "no-store"
+
+    # Block dotfiles (.env, etc.), _chat.txt, SQLite DB files, and CLI scripts
+    @blocked {
+        not path /.well-known/*
+        path_regexp sensitive (?i)(^|/)(\.|_chat\.txt$|chronicle\.sqlite|index_chats\.php$|scan\.php$)
+    }
+    handle @blocked {
+        respond "Forbidden" 403
+    }
+
+    handle {
+        php_fastcgi unix//run/php/php8.4-fpm.sock
+        file_server
+    }
+}
+```
+
+Validate and reload:
+
+```bash
+sudo caddy validate --config /etc/caddy/Caddyfile
+sudo systemctl reload caddy
+```
+
+### 3. HTTP/3 Verification
+
+Caddy v2.6+ enables HTTP/3 automatically on the same port over **UDP**. Ensure your host firewall permits UDP on that port for your private interface (e.g., on UFW: `sudo ufw allow in on tailscale0 to any port 8000 proto udp`; not needed if `tailscale0` already allows `Anywhere`).
+
+```bash
+# Confirm Caddy bound UDP and advertises h3
+ss -ulnp | grep 8000
+curl -skI https://your-domain.example:8000/ | grep -i alt-svc
+```
+
+In browser DevTools → **Network** → enable the **Protocol** column; the first load negotiates `h2` and reads `Alt-Svc`, and subsequent reloads upgrade to `h3`.
+
+---
+
+## Verification Checks
+
+```bash
+# Sensitive files must return 403
+curl -skI https://your-domain.example:8000/.env | head -n 1
+curl -skI https://your-domain.example:8000/chronicle.sqlite | head -n 1
+curl -skI https://your-domain.example:8000/index_chats.php | head -n 1
+
+# Range (206) + MIME on a voice note
+curl -skI -H "Range: bytes=0-99" "https://your-domain.example:8000/<folder>/<voice>.opus" | grep -iE 'HTTP/|content-type|accept-ranges'
+
+# Compression on app.js
+curl -skI -H "Accept-Encoding: gzip, zstd" https://your-domain.example:8000/app.js | grep -iE 'content-encoding|cache-control'
+```
+
+---
+
+## `.gitignore` Recommendations
+
+In addition to OS metadata files (`*.DS_Store`, `Thumbs.db`, `desktop.ini`), ignore secrets, generated runtime artifacts, and personal chat folders:
 
 ```gitignore
-# Personal chat data — do not commit
+# Secrets & generated runtime data
+.env
+chronicle.sqlite
+chronicle.sqlite-wal
+chronicle.sqlite-shm
+thumbs/
+
+# Personal chat data — list each export folder
 Alice Export/
 Family Group/
 ```
@@ -157,7 +249,7 @@ Family Group/
 <div align="center">
 <br>
 
-**_Architected by Nauman Shahid_**
+**_Original project architected by Nauman Shahid_**
 
 <br>
 

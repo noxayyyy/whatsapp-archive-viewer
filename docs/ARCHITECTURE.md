@@ -1,6 +1,6 @@
 # Architecture Reference
 
-This document provides a technical reference for the WhatsApp Archive Viewer codebase. It covers the parser design, the virtual DOM windowing system, the boot sequence, the global state model, the chat merge engine, and the full-text search implementation.
+This document describes the technical architecture of the WhatsApp Archive Viewer: the unified CLI indexing pipeline, SQLite schema and FTS5 hybrid search, HTTP API, frontend caching and virtual DOM windowing, merge engine, WhatsApp Markdown formatter, shared voice player, and image lightbox.
 
 ---
 
@@ -8,249 +8,175 @@ This document provides a technical reference for the WhatsApp Archive Viewer cod
 
 ```mermaid
 flowchart LR
-    subgraph Boot ["Boot Sequence"]
-        A["initApp()"] -->|"fetch scan.php"| B["scan.php returns [{id, files}]"]
-        B -->|"parallel fetch _chat.txt per folder"| C["parseChat()"]
-        C -->|"extract last message stats only"| D["globalFolderStats{}"]
-        D --> E["renderSidebar()"]
+    subgraph Index ["CLI Indexing (index_chats.php)"]
+        FS["Export Folders\n(_chat.txt + media)"] --> S1["Stage 1: Stream Parser\n+ O(1) File Lookup + file_size"]
+        S1 --> DB[("chronicle.sqlite\nWAL · FTS5")]
+        DB --> S2["Stage 2: Thumbnails\nffmpeg (video) · IM/ffmpeg (image)"]
+        S2 --> TH["thumbs/<sha1>.jpg"]
+        DB --> S3["Stage 3: ffprobe\nduration_sec"]
+        S3 --> DB
+        DB --> S4["Stage 4: PRAGMA optimize\n(+ optional VACUUM / checkpoint)"]
     end
 
-    subgraph OnSelect ["On Chat Selection"]
-        F["loadChat() / loadMergedChat()"] -->|"fetch + parseChat() if not cached"| G["allChats{}"]
-        G --> H["renderMessageChunk()"]
-        H --> I["DOM Window (max 200 nodes)"]
+    subgraph Runtime ["Request Path (Caddy + PHP-FPM + app.js)"]
+        Boot["initApp()"] -->|"GET api.php?action=list"| API["api.php\n(query_only = ON)"]
+        API --> Sidebar["renderSidebar()\n+ pre-indexed filter"]
+        Sidebar --> Select["openChatSession()"]
+        Select -->|"LRU hit or GET messages"| Win["Virtual DOM Window\n(max 200 .msg nodes)"]
+        Select -->|"Lazy if drawer visible"| Drawer["Media Drawer\nMedia / Video / Audio / Files"]
     end
-
-    E -->|"user clicks chat"| F
 ```
 
-The application has two distinct data phases. The boot phase populates only the sidebar. The selection phase parses the full message array and renders the virtual DOM window.
+All heavy parsing, thumbnail extraction, and audio probing run once offline via CLI. At runtime, the browser receives only lightweight JSON pages and static cached assets.
 
 ---
 
-## The Parser: Interpreting `_chat.txt`
+## The Unified Indexer: `index_chats.php`
 
-The entire message parsing logic is contained in `parseChat()` in `app.js`. WhatsApp's export format is line-delimited plain text. Each message occupies one or more lines beginning with a timestamp bracket.
+`index_chats.php` is strictly CLI-only (`PHP_SAPI === 'cli'`) and runs four incremental stages:
 
-The primary pattern (line 3 of `app.js`):
+### Stage 1: Chat Parsing & Fingerprinting
+- Discovers subdirectories containing `_chat.txt` (skipping dotfiles/dotdirs).
+- Computes a fingerprint per folder from `_chat.txt` `mtime`, `filesize`, and a SHA-1 hash of the sorted directory file listing. Unchanged folders are skipped unless `--force` or `--force-chats` is passed.
+- Removes deleted folders from SQLite using an explicit `DELETE FROM messages WHERE chat_id = ?` before deleting from `chats`, ensuring FTS5 `AFTER DELETE` triggers stay synchronized.
+- Streams `_chat.txt` line-by-line via `fopen()` / `fgets()` inside a per-chat transaction (constant memory even on huge transcripts).
+- Strips leading invisible Unicode directional/BOM marks (`\x{200B}-\x{200F}`, `\x{202A}-\x{202E}`, `\x{2060}`, `\x{FEFF}`).
+- Uses anchored header matching and dual attachment matching:
+  ```php
+  const DATE_REGEX = '/^(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*(\d{1,2}:\d{1,2}(?::\d{1,2})?(?:\s*[aApP][mM])?)\s*-\s*(.*?):\s*(.*)$/u';
+  const ATTACHMENT_REGEX = '/<attached:\s*([^>]+)>|([^\n\r\t]+?)\s*\(file attached\)/iu';
+  ```
+- Resolves attachments in **O(1)** via `$exactMap` (case-sensitive) with `$lowerMap` (case-insensitive) fallback.
+- Classifies extensions:
+  - `image`: `jpg`, `jpeg`, `png`, `gif`, `webp`
+  - `video`: `mp4`, `mov`, `avi`, `mkv`
+  - `audio`: `opus`, `ogg`, `m4a`, `mp3`, `aac`, `wav`, `weba` (`.amr` stays `doc` because browsers lack native decoding)
+  - `doc`: all other attachments
+- Stores UTC Unix `timestamp` and original file order `seq` alongside `file_size` (via `filesize()`). On incremental updates, previously probed `duration_sec` values are preserved in memory before replacing a chat's rows so unchanged voice notes aren't re-probed.
+- Backfills `file_size` for any existing media rows where `file_size IS NULL`.
 
-```javascript
-const DATE_REGEX = /\[(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*(\d{1,2}:\d{1,2}(?::\d{1,2})?)\]\s*(.*?):\s*(.*)/;
-```
+### Stage 2: Video & Image Thumbnails
+- Output path: `thumbs/<sha1(chat_id + "\0" + filename)>.jpg` (permissions `0644`).
+- **Videos:** Extracted via `ffmpeg` at `-ss 0.1` (falling back to `-ss 0` for very short clips), scaled to `scale='min(320,iw)':-2` (`-q:v 6`).
+- **Images:** Only `jpg`, `jpeg`, and `png` are thumbnailed (`THUMB_IMAGE_EXTS`). `.gif` and `.webp` are intentionally skipped to preserve animations and sticker transparency (WhatsApp `.webp` stickers frequently use `ANIM`/`ANMF` chunks and alpha channels). Files smaller than 30 KB (`IMAGE_THUMB_MIN_BYTES`) are skipped, and any generated thumbnail not smaller than the original is discarded. Prefers ImageMagick (`magick`/`convert` with `-auto-orient -background "#202c33" -flatten -thumbnail "400x400>" -strip -quality 82`) and falls back to `ffmpeg`.
+- Automatically prunes orphaned thumbnails when chats are deleted or when `--prune` is passed.
 
-Group captures:
-- Group 1: date string (`DD/MM/YYYY` or `DD/MM/YY`)
-- Group 2: time string (with or without seconds)
-- Group 3: sender name (everything before the first `: ` after the timestamp)
-- Group 4: message text (everything after the first `: `)
+### Stage 3: Audio Durations
+- Probes audio rows where `duration_sec IS NULL` (or all rows with `--force`) using `ffprobe`.
+- Reads container `format=duration` first; falls back to `select_streams a:0 stream=duration`.
+- Updates rows inside a single SQLite transaction.
 
-Multi-line messages are handled by appending continuation lines to the previous message's text until a new timestamp pattern is matched.
-
-Media attachments are detected via a second pattern (line 4 of `app.js`):
-
-```javascript
-const ATTACHMENT_REGEX = /<attached: (.*?)>/;
-```
-
-When this pattern matches within a message's text, the filename is extracted and cross-referenced against the folder's file inventory (supplied by `scan.php`) to determine whether the attachment is present or missing.
-
-Each parsed message object has this schema:
-
-```javascript
-{
-    date: "15/11/2023",
-    time: "14:32:05",
-    sender: "Alice",
-    text: "See you tomorrow",
-    filename: null,       // populated for media messages
-    ext: null,            // file extension
-    path: null,           // relative path for fetch
-    isMissing: false,     // true if file not in inventory
-    originalIndex: 1042   // position in the full messages array
-}
-```
-
-`originalIndex` is critical: it links DOM elements back to their position in the messages array, enabling the `jumpToMessage()` function to locate any message regardless of the current virtual window position.
+### Stage 4: SQLite Housekeeping
+- Runs `PRAGMA optimize;` on every run.
+- Runs `VACUUM;` when `--vacuum` is passed, and `PRAGMA wal_checkpoint(TRUNCATE);` on `--vacuum`, `--force`, or after deleting chats.
 
 ---
 
-## Virtual DOM Windowing
+## SQLite Schema
 
-WhatsApp archives frequently exceed tens of thousands of messages. Rendering all of them simultaneously as DOM nodes causes memory exhaustion and layout freezes. The windowing system bounds the live DOM node count to `MAX_DOM_MSGS` (default: 200) regardless of total archive size.
+Database: `chronicle.sqlite` (`journal_mode = WAL`, `synchronous = NORMAL`, `temp_store = MEMORY`).
 
-Three constants govern the performance budget (lines 5-7 of `app.js`):
-
-```javascript
-const MSG_CHUNK_SIZE = 50;   // messages added per scroll trigger
-const MEDIA_CHUNK_SIZE = 30; // media items added per scroll trigger
-const MAX_DOM_MSGS = 200;    // maximum live message nodes in the DOM
-```
-
-The current window position is tracked in `renderState`:
-
-```javascript
-let renderState = {
-    msgStartIndex: 0,    // index of first message currently in the DOM
-    msgEndIndex: 0,      // index of last message currently in the DOM
-    mediaIndex: 0,       // pagination cursor for the media drawer
-    isSearching: false,  // blocks scroll-triggered loads during search
-    isHistoryView: false // flags a jump-to-message navigation state
-};
-```
-
-`msgStartIndex` and `msgEndIndex` always describe a valid slice of `allChats[currentChatID].messages`. The DOM always reflects exactly that slice. When the user scrolls to the top edge, `handleMessageScroll()` prepends the previous chunk and calls `pruneDOM('bottom')` to remove an equivalent number of nodes from the bottom edge, and vice versa.
-
-### Scroll Compensation on Prepend
-
-Prepending content to a scrollable container shifts all existing content downward visually. Without compensation, the viewport would appear to jump. `renderMessageChunk()` compensates by recording `scrollHeight` before insertion and restoring the scroll offset afterwards:
-
-```javascript
-const oldScrollHeight = container.scrollHeight;
-container.insertAdjacentHTML('afterbegin', html);
-const newScrollHeight = container.scrollHeight;
-container.scrollTop = newScrollHeight - oldScrollHeight;
-```
-
-### DOM Pruning and Index Tracking
-
-`pruneDOM()` removes nodes from the opposite edge of the window after each chunk load. The container holds three node types: `.msg` (message bubbles), `.date-divider` (date separators), and `.source-boundary` (merge indicators). Only `.msg` nodes correspond to positions in the messages array. The index update therefore counts only nodes of class `.msg`:
-
-```javascript
-let msgCount = 0;
-for (let i = 0; i < toRemove; i++) {
-    if (children[i]) {
-        removedHeight += children[i].offsetHeight;
-        if (children[i].classList.contains('msg')) msgCount++;
-        children[i].remove();
-    }
-}
-container.scrollTop = Math.max(0, container.scrollTop - removedHeight);
-renderState.msgStartIndex += msgCount;
-```
-
-Using the total `toRemove` count instead of `msgCount` would accumulate index error on every prune cycle, eventually causing jump-to-message navigation to target incorrect positions.
-
----
-
-## Boot Sequence: `initApp()`
-
-```mermaid
-sequenceDiagram
-    participant App as app.js (initApp)
-    participant PHP as scan.php
-    participant FS as Filesystem
-
-    App->>PHP: GET scan.php (X-Chronicle-Token)
-    PHP->>FS: scandir('.')
-    FS-->>PHP: folder list
-    PHP-->>App: JSON [{id, files}, ...]
-
-    par For each folder (parallel)
-        App->>FS: GET /folder/_chat.txt (X-Chronicle-Token)
-        FS-->>App: raw _chat.txt text
-        App->>App: parseChat(text, folder, files)
-        App->>App: extract {timestamp, lastMsg, lastDate} from last message
-        App->>App: globalFolderStats[folder] = stats object
-    end
-
-    App->>App: detect merge groups → globalValidGroups{}
-    App->>App: sort globalSidebarEntries by timestamp DESC
-    App->>App: renderSidebar()
-```
-
-`initApp()` calls `parseChat()` for every folder at boot purely to extract sidebar statistics. The full `messages` and `media` arrays returned by `parseChat()` are discarded. Only `globalFolderStats{}` is retained.
-
-`allChats{}` remains empty at boot. It is populated on the first time a user opens each individual chat via `loadChat()` or `loadMergedChat()`, then cached for subsequent visits.
-
----
-
-## Global State Model
-
-| Object | Populated | Contents |
-|---|---|---|
-| `globalFolderStats{}` | Boot (`initApp`) | `{id, timestamp, lastMsg, lastDate}` per folder. Sidebar data only. |
-| `globalValidGroups{}` | Boot (`initApp`) | Merge group definitions: `{ baseName: [{id, files}, ...] }`. |
-| `globalChatFolders[]` | Boot (`initApp`) | Raw `scan.php` response. |
-| `globalSidebarEntries[]` | Boot (`initApp`) | Sorted sidebar entries (merged groups + standalone chats). |
-| `allChats{}` | On first selection | Full `{messages, media}` per chat. Persists across the session. |
-| `currentChatID` | On selection | The active chat's key in `allChats{}`. |
-
-`allChats{}` is the single source of truth for message and media data. Its key is either the folder name (for standalone chats) or the merge group's base name (for merged chats).
-
----
-
-## The Chat Merge Engine
-
-### Detection (in `initApp()`)
-
-Exporting the same chat multiple times produces sibling export folders. This occurs naturally: a chat is exported in 2024, the history is cleared, and a second export is made in 2025. Both exports share the same contact name but receive suffix variants to avoid overwriting the previous folder on the filesystem (`Alice_01`, `Alice_02`, or `Alice(1)`, `Alice(2)`).
-
-The merge engine supports two suffix patterns:
-
-| Pattern | Example folders |
+| Table / Virtual Table | Purpose |
 |---|---|
-| Underscore-numbered | `Alice`, `Alice_01`, `Alice_02` |
-| Parentheses-numbered | `Alice`, `Alice(1)`, `Alice(2)` |
+| `meta` | Key/value metadata (`fts_enabled`). |
+| `chats` | One row per folder: `id`, `last_ts`, `last_msg`, `last_date`, `msg_count`, `chat_mtime`, `chat_size`, `files_hash`. |
+| `messages` | One row per message: `id` (PK), `chat_id`, `seq`, `timestamp`, `date_str`, `time_str`, `sender`, `text`, `clean_text`, `is_media`, `media_type`, `filename`, `is_missing`, `duration_sec`, `file_size`. |
+| `messages_fts` | External-content FTS5 virtual table over `(sender, text)` with `unicode61` tokenizer, kept in sync by `messages_ai` (`AFTER INSERT`) and `messages_ad` (`AFTER DELETE`) triggers. |
 
-The detection algorithm:
-1. Groups all folders by their base name (the name stripped of any suffix).
-2. For each group with two or more members, verifies that the numbered suffixes form a gapless sequence starting from 1 (or that a single unsuffixed base folder exists).
-3. Groups that pass validation are stored in `globalValidGroups{}` as merge candidates. All others are treated as standalone chats.
-
-The base folder (no suffix) is optional. A pair such as `Alice_01` + `Alice_02` forms a valid group without a plain `Alice` folder.
-
-### Merging (in `loadMergedChat()`)
-
-When a user opens a merge group:
-1. `_chat.txt` is fetched from each sibling folder in sequence.
-2. Each file is parsed by `parseChat()` and every message is tagged with `sourceFolder`.
-3. All message arrays are concatenated and sorted globally by `parseDateString(date, time)`, with the full message text as an alphabetical tiebreak for messages with identical timestamps.
-4. A forward-pass deduplication step removes messages where all four fields (`date`, `time`, `sender`, `text`) are identical to the previous message. This removes the exact duplicates that appear at the boundary between sibling exports.
-5. The merged array is written to `allChats[baseName]` and cached.
-
-Source-boundary dividers are inserted into the DOM between messages from different source folders, providing a visual indicator of where one export ends and the next begins.
+Key composite indexes:
+- `idx_messages_chat_order` on `(chat_id, timestamp, seq, id)` — fast cursor pagination and backward `LIKE` scans.
+- `idx_messages_order` on `(timestamp, seq, id)` — merged multi-folder ordering.
+- `idx_messages_media` on `(chat_id, is_media, is_missing, media_type, timestamp, seq, id)` — newest-first media drawer queries.
 
 ---
 
-## Full-Text Search
+## Configuration & Auth Bridge: `config.php`
 
-`handleSearch()` filters `allChats[currentChatID].messages` against the user's query:
+`config.php` replaces both the old `config.js` and inline PHP token constants:
 
-```javascript
-const escapedQ = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const re = new RegExp(escapedQ, 'gi');
-```
-
-The query is escaped before constructing the `RegExp` to prevent crashes from metacharacter input. Matches are rendered as standalone DOM cards with the matched substring highlighted via the same `RegExp`. Results are capped at 250 with a user-facing notice when the cap is reached.
-
-Each result card calls `window.jumpToMessage(index)` on click, which centred the target message's `originalIndex` within a new `MSG_CHUNK_SIZE` window and scrolls it into view with a `flash-highlight` animation.
+- Parses `.env` in the app root (supporting quotes, escaped characters in double quotes, `export ` prefixes, comments, and `getenv()` fallback).
+- Defines PHP constants `MY_NAME` and `SCAN_TOKEN` (also checking `TOKEN` as a fallback env key).
+- When `require_once`'d by `api.php`, produces no output.
+- When requested directly by the browser (`realpath($_SERVER['SCRIPT_FILENAME']) === realpath(__FILE__)`), responds with `Content-Type: application/javascript`, `Cache-Control: no-store`, and exports `MY_NAME` and `SCAN_TOKEN` as an ES module.
 
 ---
 
-## Media Library
+## Read-Only API: `api.php`
 
-The media drawer is populated by `renderMediaDrawer()`, which reads `allChats[currentChatID].media`. The media object is structured at parse time:
+Opens `chronicle.sqlite` with `PRAGMA query_only = ON` and validates `X-Chronicle-Token` using `hash_equals()`. Multi-folder merged chats pass repeated `folders[]` query parameters (avoiding delimiter collisions with folder names containing commas or spaces).
 
-```javascript
-media: {
-    images: [ {path, filename, ext, isMissing} ],
-    videos: [ {path, filename, ext, isMissing} ],
-    docs:   [ {path, filename, ext, isMissing} ]
-}
-```
+| Action | Behavior |
+|---|---|
+| `action=list` | Returns sidebar metadata from `chats` ordered by `last_ts DESC, id ASC`. |
+| `action=messages` | Keyset cursor pagination (`dir=latest\|before\|after`) using `(timestamp, seq, id)` row-value comparisons. Fetches `limit + 1` rows to compute `has_more_before` / `has_more_after`. For merged chats, deduplicates consecutive identical `(date_str, time_str, sender, text)` rows **after** capturing raw `first_cursor` / `last_cursor` so pagination never drifts. |
+| `action=around` | Fetches half before + target + half after around `msg_id` (backfilling the opposite side near chat boundaries) for `jumpToMessage()`. |
+| `action=search` | Hybrid FTS5 / `LIKE` search capped at 250 matches (see below). |
+| `action=media` | Returns `images`, `videos`, `audio`, or `docs` ordered newest-first (`ORDER BY timestamp DESC, seq DESC, id DESC`), including `thumb`, `sender`, `date`, `duration`, and `fileSize`. |
 
-Items are rendered in batches of `MEDIA_CHUNK_SIZE` (default: 30). An `IntersectionObserver` on a sentinel element at the bottom of the drawer triggers the next batch load as the user scrolls.
+### Hybrid Search Strategy
 
-Video items include a 5-second preview that plays on hover (desktop) or tap (mobile). A singleton pattern ensures only one video plays at any time: the `HTMLVideoElement.play()` call on a new item pauses the previously active player before starting.
+Pure FTS5 prefix queries like `"a"*` or `"the"*` expand huge posting lists across all chats, forcing SQLite to join and sort hundreds of thousands of rows before applying `LIMIT 250`. To prevent slow queries and timeouts:
 
-A context menu (right-click on desktop, long-press on mobile) provides Full Screen and Download actions. Menu position is clamped to the viewport boundaries using `getBoundingClientRect()` to prevent overflow on small screens.
+1. **Short tokens (`< 3` chars) or non-word queries (punctuation/emojis):** Skip FTS5 and run a backward `LIKE` scan ordered by `(timestamp DESC, seq DESC, id DESC)` — stops as soon as the newest 250 hits are found.
+2. **3-character tokens:** Exact FTS5 match (no wildcard expansion). **4+ character tokens:** Prefix match (`"term"*`).
+3. **Cardinality probe:** Before joining FTS5 hits to `messages`, runs:
+   ```sql
+   SELECT COUNT(*) FROM (SELECT 1 FROM messages_fts WHERE messages_fts MATCH ? LIMIT 5001)
+   ```
+   If the query has `<= 5000` hits across the database, the FTS5 `JOIN` runs in milliseconds. If it exceeds `5000`, it switches immediately to the backward newest-first `LIKE` scan.
+
+On the frontend, live search skips 1-character input (unless pressing `Enter`) and debounces by `350ms`.
+
+---
+
+## Frontend Architecture: `app.js`
+
+### Caching, Cancellation & Scroll Performance
+- **LRU caches:** `chatLatestCache` (max 20 chats) and `mediaCache` (max 40 `chatKey::tab` entries) make switching back to recent chats, clearing search, and flipping drawer tabs instantaneous.
+- **`audioDurationCache`:** Maps audio URLs to resolved durations so switching playback between voice notes never resets an already-known ending timestamp back to `--:--`.
+- **`AbortController`:** Separate controllers for chat pagination, search, and media drawer cancel superseded in-flight HTTP requests immediately.
+- **Scroll throttling:** Both `#messageContainer` and `#drawerContent` scroll listeners are gated by `requestAnimationFrame` with `{ passive: true }`.
+- **Pre-indexed sidebar filter:** `renderSidebar()` builds `sidebarIndex[]` with pre-lowercased names and DOM references so `filterContacts()` never queries the DOM or reads `innerText` while typing.
+- **Event delegation:** Single listeners on `#messageContainer` and `#drawerContent` replace inline `onclick` string builders (preventing quoting errors on filenames with apostrophes).
+
+### Virtual DOM Windowing (Cursor-Based)
+- Constants: `MSG_CHUNK_SIZE = 50`, `MAX_DOM_MSGS = 200`, `MEDIA_CHUNK_SIZES = { images: 30, videos: 12, audio: 20, docs: 30 }`.
+- Each `.msg` bubble carries `data-id`, `data-ts`, `data-seq`, and `data-date`.
+- Prepending older messages restores scroll position via `scrollHeight` delta; duplicate adjacent `.date-divider` nodes are collapsed after insertion.
+- When `pruneDOM()` trims nodes past `MAX_DOM_MSGS`, `firstCursor` / `lastCursor` are re-read directly from the remaining boundary `.msg` elements so cursor state stays exact. If the active voice-note bubble is pruned out of the DOM, `resetVoicePlayer()` stops playback cleanly to avoid ghost audio.
+
+### Chat Merge Engine
+- Groups folders matching `/^(.+?)_(\d{2})$/` or `/^(.+?)\((\d+)\)$/` when numbered suffixes form a gapless sequence of length ≥ 2 (base unsuffixed folder is optional).
+- Per-group merge toggle is persisted in `localStorage` (`chronicle_merge_<baseName>`).
+- Merged requests send `folders[]` to `api.php`; SQLite orders across folders by `(timestamp, seq, id)`, deduplicates boundary copies, and inserts `.source-boundary` dividers when `sourceFolder` changes while scrolling forward.
+
+### WhatsApp Markdown & Safe Search Highlighting
+- `formatWhatsAppText()` splits out triple-backtick code blocks, inline code, and `http(s)://` URLs before applying boundary-aware `*bold*`, `_italic_`, and `~strikethrough~` regexes (preventing accidental formatting inside URLs, code, or `snake_case` filenames).
+- `\n` → `<br>` runs on both plain messages and media captions.
+- `highlightHTMLTextNodes()` splits rendered HTML on tags (`/<[^>]+>/`) and only wraps matches inside text nodes while skipping HTML entities (`&amp;`, `&#039;`, etc.).
+
+### Media Drawer, Retractable Panels & Lazy Loading
+- Desktop (`> 768px`): Both sidebar and media drawer are independently retractable via header toggles, persisted in `localStorage` (`chronicle_sidebar_collapsed`, `chronicle_drawer_collapsed`). Collapsed drawers are treated as hidden by `isDrawerVisible()`, deferring API fetches until reopened.
+- Mobile (`≤ 768px`): Drawer stays deferred (`drawerDirty = true`) until tapped open; jumping to a message from the drawer or lightbox automatically closes the overlay.
+- Videos with pre-generated `poster` thumbnails set `preload="none"` and are excluded from `IntersectionObserver`, downloading zero video bytes until Play is clicked. Videos without thumbnails fall back to `IntersectionObserver` (`rootMargin: '150px 0px'`) to attach `data-src` on approach.
+- Video `⋮` context menus anchor to the clicked button, flip upward near the bottom edge, and compensate for transformed ancestors on mobile.
+- All four tabs expose a **Go to message** action (`↗` button on images/audio/files, lightbox header button on images, and top menu item on videos).
+
+### Shared Voice Player
+- One global `new Audio()` instance (`preload = 'none'`) serves every voice note across chat bubbles, search results, and the Audio drawer tab.
+- Supports play/pause, scrubbing, `-5s` / `+5s` skip, and global speed cycling (`1x → 1.5x → 2x`).
+- Reads precomputed `duration` from SQLite immediately and updates `audioDurationCache` on `loadedmetadata` / `durationchange`. Starting a video preview pauses active audio and vice versa.
+
+### Image Lightbox
+- Renders full-resolution originals (`data-full-src`) while chat bubbles and drawer tiles display compact thumbnails.
+- Supports Previous/Next gallery cycling across images in the active context (drawer or chat stream), keyboard shortcuts (`Esc`, `ArrowLeft`, `ArrowRight`), mobile touch swipe, Open Original, Download, and Go to message (from drawer/search).
 
 ---
 
 <div align="center">
 <br>
 
-**_Architected by Nauman Shahid_**
+**_Original project architected by Nauman Shahid_**
 
 <br>
 
@@ -262,3 +188,4 @@ A context menu (right-click on desktop, long-press on mobile) provides Full Scre
 <br>
 
 Licensed under the [MIT Licence](LICENSE).
+

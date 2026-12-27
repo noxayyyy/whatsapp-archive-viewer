@@ -1,30 +1,31 @@
 # WhatsApp Archive Viewer
 
 ![PHP](https://img.shields.io/badge/PHP-8.0+-777BB4?style=for-the-badge&logo=php&logoColor=white)
+![SQLite](https://img.shields.io/badge/SQLite-WAL%20%2B%20FTS5-003B57?style=for-the-badge&logo=sqlite&logoColor=white)
 ![JavaScript](https://img.shields.io/badge/JavaScript-ES2020+-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black)
-![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-4FC08D?style=for-the-badge)
+![Caddy](https://img.shields.io/badge/Caddy-HTTP%2F2%20%26%20HTTP%2F3-1F88C0?style=for-the-badge&logo=caddy&logoColor=white)
 ![Licence](https://img.shields.io/badge/Licence-MIT-0078D4?style=for-the-badge)
 
-A fully local, zero-dependency WhatsApp archive viewer. Parses `_chat.txt` export files and renders them as a searchable, dark-mode chat interface. Handles archives of any size, including chats exceeding 500,000 messages, with no uploads, no third-party APIs, and no build toolchain.
-
-All data processing happens in the browser. Nothing leaves the machine.
+A fully local, self-hosted WhatsApp archive viewer with a zero-build vanilla frontend and a lightweight PHP + SQLite (WAL + FTS5) backend. Indexes `_chat.txt` export folders once via CLI and serves them as a fast, searchable, dark-mode chat interface—even for archives exceeding 500,000 messages—with no uploads, no third-party APIs, and no external font/CDN requests.
 
 ---
 
 ## What It Does
 
-WhatsApp's "Export Chat" feature produces a folder containing `_chat.txt` (the full message transcript) and any attached media files. Most text editors render this as an unreadable wall of timestamps and metadata. This application renders the same folder as a faithful, fully navigable WhatsApp-style chat interface.
+WhatsApp's "Export Chat" feature produces a folder containing `_chat.txt` and any attached media files. This application indexes those folders into a local SQLite database and renders them as a faithful, responsive WhatsApp-style interface.
 
 **Core capabilities:**
 
-- **Offline, local-first.** No server-side message processing. Place the application files alongside the export folders, start a local PHP server for directory scanning, and everything runs in the browser.
-- **Handles any archive size.** A virtual DOM windowing system keeps at most 200 message nodes in the DOM at any time. Chats with 500,000 messages open in under two seconds.
-- **Multi-chat support.** The sidebar auto-discovers all export folders in the directory, sorted by last-message timestamp. Switch between chats without a page reload.
-- **Chat merge engine.** Exporting the same chat multiple times produces sibling folders with suffix patterns (`Alice`, `Alice_01`, `Alice_02`). This arises naturally when a chat is exported, the history is cleared, and further exports are made months or years later. A per-chat toggle merges all sibling folders into one chronological, deduplicated stream, reconstructing the full history across all exports.
-- **Full-text search.** Searches the entire message history and renders up to 250 matches. Each result jumps directly to the target message with an animated highlight.
-- **Media library.** A tab-based drawer (Images / Videos / Files) aggregates all media from the active chat. Videos include an inline 5-second preview. All files are available for download.
-- **Token authentication.** The PHP directory scanner requires a matching `X-Chronicle-Token` header on every request. Unauthenticated access returns HTTP 403.
-- **Zero dependencies.** No npm, no build step, no framework. One HTML file, one CSS file, one JavaScript module, one PHP script.
+- **Local & private.** Runs entirely on your machine or private home server (e.g., over Tailscale). Self-hosted fonts and local SVG favicon mean zero external network calls.
+- **SQLite-backed speed.** An incremental CLI script (`index_chats.php`) parses new/changed `_chat.txt` files into SQLite with WAL mode and FTS5 full-text search. Only sidebar metadata loads at boot, and chats paginate 50 messages at a time using keyset cursors.
+- **Handles massive archives.** A virtual DOM window keeps at most 200 message nodes live at any time, paired with `AbortController` request cancellation, `requestAnimationFrame` scroll throttling, and LRU in-memory caches.
+- **Multi-chat & merge engine.** Auto-discovers all export folders sorted by last-message timestamp. Sibling exports with suffix patterns (`Alice`, `Alice_01`, `Alice_02` or `Alice(1)`, `Alice(2)`) can be toggled into a single chronological, deduplicated conversation stream with source-boundary dividers.
+- **Fast hybrid search.** Uses SQLite FTS5 with a cardinality probe for rare/specific terms and automatically falls back to an index-ordered backward `LIKE` scan for short (`< 3` char) queries, emojis, punctuation, or high-frequency words. Results highlight safely inside text nodes and jump directly into surrounding context.
+- **WhatsApp Markdown.** Renders `*bold*`, `_italic_`, `~strikethrough~`, `` `inline code` ``, ```` ```code blocks``` ````, and clickable `http(s)://` links without mangling URLs, filenames, or code.
+- **Custom voice message player.** Plays `.opus`, `.ogg`, `.m4a`, `.mp3`, `.aac`, `.wav`, and `.weba` audio inline and in the drawer using a single shared `Audio` instance. Includes play/pause, interactive scrubbing, `-5s`/`+5s` skip, `1x / 1.5x / 2x` speed toggle, and precomputed durations via `ffprobe`.
+- **Pre-generated thumbnails & image lightbox.** Generates static `.jpg` poster thumbnails for videos (`ffmpeg`) and large `.jpg`/`.png` images (ImageMagick or `ffmpeg`), skipping `.gif` and `.webp` stickers to preserve animation and transparency. Clicking any image opens a full-resolution gallery lightbox with keyboard (`Esc`, `←`, `→`) and touch swipe navigation.
+- **Four-tab media drawer.** Retractable on desktop (persisted in `localStorage`) and lazy-loaded on mobile. Tabs for **Media**, **Video**, **Audio**, and **Files**, sorted newest-first, with sender name, `DD/MM/YYYY` date, file sizes (stored in SQLite), and one-click **Go to message** across every tab.
+- **Token authentication.** `config.php` parses `.env` and shares `SCAN_TOKEN` between `api.php` and the browser. Every API request requires a matching `X-Chronicle-Token` header (`hash_equals()`), and Caddy blocks direct HTTP access to `.env`, `chronicle.sqlite*`, `_chat.txt`, and `index_chats.php`.
 
 ---
 
@@ -32,25 +33,39 @@ WhatsApp's "Export Chat" feature produces a folder containing `_chat.txt` (the f
 
 ```mermaid
 flowchart TB
-    subgraph Browser ["Browser — Vanilla JavaScript"]
-        config["config.js\nMY_NAME · SCAN_TOKEN"]
-        app["app.js\nParser · Virtual DOM Renderer\nSearch · Merge Engine · Media Library"]
-        ui["index.html + style.css\nSPA Shell · Dark Theme · Responsive Layout"]
-        config -->|import| app
-    end
-
-    subgraph Server ["PHP Server (local or hosted)"]
-        scan["scan.php\nDirectory Scanner\nToken Authentication Guard"]
+    subgraph CLI ["One-Time / Incremental CLI"]
+        indexer["index_chats.php\nParser · ffmpeg/ImageMagick Thumbs\nffprobe Durations · file_size · PRAGMA optimize"]
         exports["WhatsApp Export Folders\n/Contact Name/_chat.txt\n/Contact Name/media files"]
+        db[("chronicle.sqlite\nWAL · FTS5")]
+        thumbs["thumbs/\n<sha1>.jpg"]
+        exports --> indexer
+        indexer --> db
+        indexer --> thumbs
     end
 
-    app -->|"GET scan.php · X-Chronicle-Token header"| scan
-    scan -->|"JSON [{id, files}]"| app
-    app -->|"GET /Contact Name/_chat.txt · X-Chronicle-Token header"| exports
-    exports -->|"Raw text"| app
-```
+    subgraph Server ["Caddy v2 (HTTP/2 & HTTP/3) + PHP-FPM"]
+        caddy["Caddyfile\nCompression · Cache-Control · MIME\nDotfile / DB / _chat.txt Blocking"]
+        env[(".env\nMY_NAME · SCAN_TOKEN")]
+        config["config.php\n.env Parser · JS Module Endpoint"]
+        api["api.php\nRead-Only JSON API\nX-Chronicle-Token Guard"]
+        env --> config
+        config -->|"require_once"| api
+        db -->|"PRAGMA query_only = ON"| api
+        thumbs --> caddy
+        exports -->|"Media (Range / 206)"| caddy
+        caddy --> api
+        caddy --> config
+    end
 
-At boot, `initApp()` fetches `scan.php`, receives the list of valid chat folders, and issues parallel `fetch()` calls to read each `_chat.txt`. Only the last-message statistics (`timestamp`, `lastMsg`, `lastDate`) are retained from each file at this stage and stored in `globalFolderStats{}` for sidebar rendering. Full message parsing is deferred to when a user selects a chat and cached in `allChats{}` thereafter.
+    subgraph Browser ["Browser — Vanilla JavaScript"]
+        app["app.js\nLRU Caches · Virtual DOM Window\nMarkdown · Voice Player · Lightbox"]
+        ui["index.html + style.css + fonts/\nThree-Panel Layout · Dark Theme"]
+    end
+
+    Browser -->|"GET config.php"| config
+    Browser -->|"GET api.php?action=... · X-Chronicle-Token"| api
+    Browser -->|"GET media, thumbs, fonts"| caddy
+```
 
 Full architecture reference: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
@@ -58,13 +73,15 @@ Full architecture reference: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
 ## Requirements
 
-| Component | Minimum |
+| Component | Minimum / Notes |
 |---|---|
-| PHP | 8.0 |
-| Browser | Chrome 90+, Firefox 90+, Safari 15+, Edge 90+ |
-| WhatsApp Export | Any platform (iOS or Android export format) |
+| PHP | 8.0+ with `pdo_sqlite` enabled (`php-fpm` strongly recommended over `php -S`) |
+| Web Server | Caddy v2 (recommended for automatic HTTP/2, HTTP/3, compression, Range/206, and blocking rules) |
+| Media Tools | `ffmpeg` & `ffprobe` (for video thumbnails and audio durations). ImageMagick (`magick`/`convert`) optional for EXIF auto-orient & PNG transparency flattening on image thumbnails. |
+| Browser | Modern Chrome, Firefox, Edge, or Safari (18.4+ for native Ogg/Opus voice playback) |
+| WhatsApp Export | iOS (`<attached: file>`) or Android (`file (file attached)`) `_chat.txt` format |
 
-No other dependencies.
+No npm, no bundler, no frontend frameworks.
 
 ---
 
@@ -73,70 +90,74 @@ No other dependencies.
 **1. Clone the repository.**
 
 ```bash
-git clone https://github.com/nshah1d/whatsapp-archive-viewer.git
+git clone <your-repo-url>
 cd whatsapp-archive-viewer
 ```
 
 **2. Add WhatsApp exports.**
 
-Place each exported chat folder directly inside the project root. Each folder must contain a file named exactly `_chat.txt`.
+Place each exported chat folder directly inside the project root. Each folder must contain a file named `_chat.txt`.
 
 ```
 whatsapp-archive-viewer/
+├── api.php
 ├── app.js
-├── config.js
+├── config.php
+├── favicon.svg
 ├── index.html
-├── scan.php
+├── index_chats.php
+├── robots.txt
 ├── style.css
+├── .env                   ← local secrets (blocked by Caddy)
+├── fonts/                 ← self-hosted Inter & JetBrains Mono .woff2
+├── thumbs/                ← generated by index_chats.php
+├── chronicle.sqlite       ← generated by index_chats.php
 │
-├── Alice Export/          ← WhatsApp export folder
-│   ├── _chat.txt          ← required filename, exact spelling
+├── Alice Export/
+│   ├── _chat.txt
 │   ├── IMG-20231225-WA0001.jpg
-│   └── VID-20231226-WA0002.mp4
+│   ├── VID-20231226-WA0002.mp4
+│   └── PTT-20231227-WA0003.opus
 │
 └── Family Group/
     ├── _chat.txt
-    └── DOC-20240101-WA0003.pdf
+    └── DOC-20240101-WA0004.pdf
 ```
 
-**3. Generate a token.**
-
-The token is a shared secret between `config.js` and `scan.php`. Any random hex string of at least 32 characters is appropriate.
+**3. Create `.env` and generate a token.**
 
 ```bash
-# Linux / macOS
 openssl rand -hex 16
-
-# Windows (PowerShell)
-$b = New-Object byte[] 16; [System.Security.Cryptography.RNGCryptoServiceProvider]::Create().GetBytes($b); [System.BitConverter]::ToString($b).Replace('-','').ToLower()
 ```
 
-**4. Configure the application.**
+Create `.env` in the project root:
 
-Open `config.js` and set both fields:
-
-```javascript
-export const MY_NAME = "Your Name";
-export const SCAN_TOKEN = 'your-generated-token';
+```dotenv
+MY_NAME="Your WhatsApp Name"
+SCAN_TOKEN="your-generated-token"
 ```
 
-`MY_NAME` must match the name that appears in `_chat.txt` for outgoing messages. Open `scan.php` and set the matching constant on line 2:
+`MY_NAME` must match the sender name that appears in `_chat.txt` for your outgoing messages. (`TOKEN` is also accepted as a fallback key name for `SCAN_TOKEN`.)
 
-```php
-define('EXPECTED_TOKEN', 'your-generated-token');
-```
+**4. Add self-hosted fonts (optional if already present).**
 
-Both values must be identical.
+Download Latin `.woff2` files for **Inter** (`400`, `500`, `600`, `700`, `400 italic`, `700 italic`) and **JetBrains Mono** (`400`) into `fonts/` and match filenames to the `@font-face` blocks at the top of `style.css`.
 
-**5. Start the PHP server.**
+**5. Run the unified indexer.**
+
+Run as your normal user (not `sudo`):
 
 ```bash
-php -S localhost:8000
+php index_chats.php
 ```
 
-**6. Open the application.**
+This indexes all chats into `chronicle.sqlite`, populates `file_size`, generates video and image thumbnails into `thumbs/`, probes audio durations via `ffprobe`, and runs `PRAGMA optimize;`. Future runs skip unchanged folders and files automatically.
 
-Navigate to `http://localhost:8000` in any modern browser.
+**6. Configure permissions, PHP-FPM, and Caddy.**
+
+See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for the exact `www-data` permissions and Caddyfile block (supporting HTTP/2, HTTP/3, compression, MIME overrides for `.opus`/`.ogg`/`.m4a`, caching, and file blocking).
+
+> **Note:** Avoid `php -S` for regular use—it is single-threaded (a slow query blocks all requests) and does not handle HTTP `206 Partial Content` Range requests reliably for audio/video scrubbing.
 
 ---
 
@@ -145,91 +166,56 @@ Navigate to `http://localhost:8000` in any modern browser.
 ```
 whatsapp-archive-viewer/
 │
-├── app.js          # All client-side logic: parser, renderer, virtual DOM,
-│                   # search, merge engine, media library
-├── config.js       # User configuration: MY_NAME, SCAN_TOKEN
-├── index.html      # SPA shell: three-panel layout, SEO metadata
-├── scan.php        # PHP backend: directory scanner, token authentication
-├── style.css       # Dark theme CSS, responsive layout
-├── robots.txt      # Disallows all crawling of hosted instances
+├── api.php            # Read-only SQLite JSON API (list, messages, around, search, media)
+├── app.js             # Frontend: LRU caches, virtual DOM, Markdown, voice player, lightbox
+├── config.php         # Parses .env; exports constants to PHP and ES module JS to browser
+├── favicon.svg        # Local SVG favicon
+├── index.html         # SPA shell: three-panel layout + lightbox modal
+├── index_chats.php    # Unified CLI indexer: chats, thumbnails, audio durations, housekeeping
+├── robots.txt         # Disallows all crawling
+├── style.css          # Dark theme, self-hosted @font-face, responsive & panel styles
+├── .env               # MY_NAME and SCAN_TOKEN (not committed; blocked over HTTP)
+├── fonts/             # Self-hosted Inter & JetBrains Mono .woff2 files
+├── thumbs/            # Pre-generated video & image thumbnails (gitignored)
+├── chronicle.sqlite   # SQLite database in WAL mode (gitignored)
 │
 ├── docs/
-│   ├── ARCHITECTURE.md   # Technical reference: parser, virtual DOM, merge engine
-│   └── CONFIGURATION.md  # Full configuration and deployment reference
+│   ├── ARCHITECTURE.md   # Technical reference: schema, API, caching, search, media pipeline
+│   └── CONFIGURATION.md  # .env, CLI flags, permissions, fonts, Caddy & HTTP/3 setup
 │
 └── LICENSE
 ```
 
 ---
 
-## Export Format
+## Indexer CLI Flags
 
-WhatsApp exports differ slightly between iOS and Android, but both produce a `_chat.txt` with lines in this format:
-
-```
-[DD/MM/YYYY, HH:MM:SS] Contact Name: Message text
-[DD/MM/YYYY, HH:MM:SS] Contact Name: <attached: filename.jpg>
-```
-
-The parser uses a single regular expression (see `app.js`, line 3):
-
-```javascript
-const DATE_REGEX = /\[(\d{1,2}\/\d{1,2}\/\d{2,4}),\s*(\d{1,2}:\d{1,2}(?::\d{1,2})?)\]\s*(.*?):\s*(.*)/;
-```
-
-This covers two-digit and four-digit years, optional seconds in the timestamp, and both date orderings produced by different regional WhatsApp settings.
-
----
-
-## Configuration
-
-Full configuration reference: [docs/CONFIGURATION.md](docs/CONFIGURATION.md)
-
-| Variable | File | Description |
-|---|---|---|
-| `MY_NAME` | `config.js` | Name as it appears in `_chat.txt` for outgoing messages. Must be an exact match. |
-| `SCAN_TOKEN` | `config.js` | Shared authentication token sent as the `X-Chronicle-Token` request header. |
-| `EXPECTED_TOKEN` | `scan.php` | Server-side constant. Must be identical to `SCAN_TOKEN`. |
-
-Both `config.js` and `scan.php` ship with empty token values. Set both to the same non-empty string before use.
-
----
-
-## Deployment
-
-For local use, the PHP built-in server (`php -S localhost:8000`) is sufficient.
-
-For a hosted deployment on any PHP-enabled web server:
-
-1. Upload `app.js`, `config.js`, `index.html`, `robots.txt`, `scan.php`, and `style.css` to a directory on the server.
-2. Upload the WhatsApp export folders to the same directory.
-3. Ensure `scan.php` has read access to the directory.
-4. Set `EXPECTED_TOKEN` in `scan.php` and `SCAN_TOKEN` in `config.js` to matching, non-empty values.
-5. Access the directory via HTTPS.
-
-`robots.txt` ships with `Disallow: /` to prevent search engines from indexing the hosted instance and its chat data. Do not remove it from a public-facing deployment.
-
-Full deployment reference: [docs/CONFIGURATION.md](docs/CONFIGURATION.md)
+| Flag | Effect |
+|---|---|
+| *(none)* | Incremental update: new/changed chats, missing `file_size`, missing thumbs, missing audio durations, `PRAGMA optimize`. |
+| `--force` | Full rebuild of all chats, thumbnails, and audio durations, plus WAL truncate checkpoint. |
+| `--force-chats` | Re-parse all `_chat.txt` files while keeping existing thumbnails and audio durations. |
+| `--prune` | Delete orphaned `.jpg` files in `thumbs/` not referenced in the database (also runs automatically when chats are removed). |
+| `--vacuum` | Run `VACUUM;` and truncate the WAL file after indexing. |
+| `--skip-thumbs` | Skip Stage 2 (image/video thumbnail generation). |
+| `--skip-audio` | Skip Stage 3 (`ffprobe` audio duration probing). |
 
 ---
 
 ## Security
 
-Full security reference: [SECURITY.md](SECURITY.md)
-
-The application follows a privacy-first model:
-
-- All message parsing and rendering is client-side. `scan.php` never reads message content; it only returns folder names and file inventories.
-- Every request to `scan.php` and every `_chat.txt` fetch requires a valid `X-Chronicle-Token` header. Mismatched or absent tokens receive HTTP 403.
-- `robots.txt` disables crawling and indexing of the hosted instance by default.
-- No analytics, no telemetry, no external scripts of any kind.
+- Direct HTTP access to dotfiles (`.env`, `.git`, etc., excluding `/.well-known/*`), `_chat.txt`, `chronicle.sqlite*`, `index_chats.php`, and legacy `scan.php` is blocked with HTTP `403` in Caddy.
+- `index_chats.php` refuses non-CLI execution (`PHP_SAPI !== 'cli'`).
+- `api.php` opens SQLite with `PRAGMA query_only = ON`, binds all query parameters via prepared statements, and validates `X-Chronicle-Token` using `hash_equals()`.
+- `robots.txt` sets `Disallow: /`, and Caddy sends `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
+- Because `config.php` sends `SCAN_TOKEN` to the browser, it is intended as a lightweight guard on a private network (such as Tailscale). If exposing publicly, place real server-side authentication (e.g., Caddy `basic_auth` or identity proxy auth) in front.
 
 ---
 
 <div align="center">
 <br>
 
-**_Architected by Nauman Shahid_**
+**_Original project architected by Nauman Shahid_**
 
 <br>
 
@@ -241,3 +227,4 @@ The application follows a privacy-first model:
 <br>
 
 Licensed under the [MIT Licence](LICENSE).
+
